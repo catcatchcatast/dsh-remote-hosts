@@ -77,7 +77,7 @@ export function publicHost(record) {
     ...(record.runtime === undefined ? {} : { runtime: record.runtime }),
     launch: record.launch === 'systemd-user' ? 'systemd-user' : 'none',
     enabled: record.enabled !== false,
-    restartAvailable: record.launch === 'systemd-user',
+    restartAvailable: record.runtime === 'desktop' ? record.state === 'connected' : record.launch === 'systemd-user',
     helperReadable: record.helperReadable === true,
   }
 }

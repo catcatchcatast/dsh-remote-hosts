@@ -44,7 +44,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
 // Public change history: docs/PUBLIC-CHANGES.md
       const officialFileUpload = url.pathname === '/api/session/uploadFileBinary'
       const workspaceFileBytes = url.pathname === '/api/workspaceFiles/readBytes' || url.pathname === '/api/officeToPdf/render'
-      const editMethod = url.pathname === sessionAccountPath ? 'POST' : editTurnMethods[url.pathname]
+      const editMethod = url.pathname === sessionAccountPath || url.pathname === '/remote-hosts/restart' ? 'POST' : editTurnMethods[url.pathname]
       if (url.origin !== base.origin || (!sidebarJson && !sidebarUpload && !sidebarFile && !officialFileUpload && !workspaceFileBytes && !editMethod && url.pathname !== '/api/upload' && !['/api/upload/v2/', '/api/file-browser/v1/'].some(prefix => url.pathname.startsWith(prefix)))) throw new Error('CARRIER_ROUTE_INVALID')
       const method = init.method ?? 'GET'
       if (editMethod && method !== editMethod) throw new Error('CARRIER_METHOD_INVALID')

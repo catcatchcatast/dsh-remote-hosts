@@ -207,7 +207,7 @@ export function createDispatcher(deps) {
     const list = await merged()
     const current = list.find(target => target.id === hostId)
     if (!current) throw new Error('HOST_NOT_FOUND')
-    if (current.launch !== 'systemd-user') throw new Error('RESTART_UNSUPPORTED')
+    if (current.runtime !== 'desktop' && current.launch !== 'systemd-user') throw new Error('RESTART_UNSUPPORTED')
     await control.restart(hostId, signal)
     return status()
   }

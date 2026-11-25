@@ -1,6 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 
 import { appendFile } from 'node:fs/promises'
+import { isWindowsDesktopHost, prepareDesktopRestart } from './desktop-restart.mjs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   BUNDLED_MANAGED_RUNTIME_LAUNCHER,
@@ -181,7 +182,8 @@ export function createLocalRuntimeRestart({
       descriptorError = toError(error, 'LOCAL_RESTART_DESCRIPTOR_INVALID')
     }
   }
-  const available = normalized !== undefined && typeof appExit === 'function'
+  const desktop = isWindowsDesktopHost(processLike)
+  const available = desktop || (normalized !== undefined && typeof appExit === 'function')
   let responseTracker = createResponseFinishTracker(webServer)
   const getResponseTracker = () => {
     // WebServer normally has its ordinary server field by construction.  A
@@ -215,25 +217,34 @@ export function createLocalRuntimeRestart({
     let responseTrackerForRun
     try {
       if (!available) throw descriptorError ?? new ManagedRuntimeError('LOCAL_RESTART_UNAVAILABLE', 'local restart is unavailable')
-      verifyCurrentRuntimeIdentity(normalized, { processLike, webServer })
       responseTrackerForRun = getResponseTracker()
-      try {
-        broker = await forkBroker({
-          descriptor: normalized,
-          parentPid: processLike?.pid,
-          fingerprint: descriptorFingerprint(normalized),
+      if (desktop) {
+        broker = await prepareDesktopRestart(processLike, () => {
+          state.state = 'failed'
+          state.lastError = 'LOCAL_RESTART_FAILED'
+          state.busy = false
+          pending = undefined
         })
-      } catch (error) {
-        throw toError(error, 'LOCAL_RESTART_BROKER_FAILED')
-      }
-      let ready
-      try {
-        ready = await Promise.resolve(broker?.ready ?? broker)
-      } catch (error) {
-        throw toError(error, 'LOCAL_RESTART_BROKER_FAILED')
-      }
-      if (!readyMessage(ready, descriptorFingerprint(normalized))) {
-        throw new ManagedRuntimeError('LOCAL_RESTART_BROKER_FAILED', 'managed runtime broker ready handshake did not match the descriptor')
+      } else {
+        verifyCurrentRuntimeIdentity(normalized, { processLike, webServer })
+        try {
+          broker = await forkBroker({
+            descriptor: normalized,
+            parentPid: processLike?.pid,
+            fingerprint: descriptorFingerprint(normalized),
+          })
+        } catch (error) {
+          throw toError(error, 'LOCAL_RESTART_BROKER_FAILED')
+        }
+        let ready
+        try {
+          ready = await Promise.resolve(broker?.ready ?? broker)
+        } catch (error) {
+          throw toError(error, 'LOCAL_RESTART_BROKER_FAILED')
+        }
+        if (!readyMessage(ready, descriptorFingerprint(normalized))) {
+          throw new ManagedRuntimeError('LOCAL_RESTART_BROKER_FAILED', 'managed runtime broker ready handshake did not match the descriptor')
+        }
       }
       // Claim after the first async boundary: the node:http server may invoke
       // the route listener before this installer's request listener in the
@@ -242,6 +253,7 @@ export function createLocalRuntimeRestart({
       responseRecord = responseTrackerForRun?.claim()
       state.state = 'requested'
       const finishExit = () => {
+        if (desktop) { broker.commit(); return }
         const initialExitCode = processLike?.exitCode
         let exitAccepted = false
         try {
@@ -294,7 +306,7 @@ export function createLocalRuntimeRestart({
       state.state = 'failed'
       state.lastError = normalizedError.code
       responseTrackerForRun?.release(responseRecord)
-      try { broker?.disconnect?.() } catch { /* preserve the restart error */ }
+      try { if (desktop) broker?.cancel?.(); else broker?.disconnect?.() } catch { /* preserve the restart error */ }
       pending = undefined
       throw normalizedError
     } finally {

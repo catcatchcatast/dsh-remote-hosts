@@ -335,6 +335,22 @@ export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket,
       if (id === 'local') throw new Error('HOST_LOCAL_READONLY')
       const target = live.find(item => item.id === id)
       if (!target) throw new Error('HOST_NOT_FOUND')
+      if (target.runtime === 'desktop') {
+        const host = perHost.get(id)
+        if (!host) throw new Error('HOST_NOT_FOUND')
+        const rpcId = randomUUID()
+        const response = await host.raw('/remote-hosts/restart', {
+          method: 'POST', signal: requestSignal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ type: 'client-request', rpcId, method: 'restart', payload: { hostId: 'local' } }),
+        })
+        if (!response.ok) { await response.body?.cancel(); throw new Error('RESTART_FAILED') }
+        const reply = await response.json()
+        if (reply.result?.ok !== true || !reply.result.value?.hosts?.some(row => row.id === 'local' && row.restartState === 'requested')) {
+          throw new Error(reply.result?.error?.code ?? 'RESTART_FAILED')
+        }
+        return
+      }
       if (target.launch !== 'systemd-user') throw new Error('RESTART_UNSUPPORTED')
       requestSignal?.throwIfAborted()
       stop(id)
