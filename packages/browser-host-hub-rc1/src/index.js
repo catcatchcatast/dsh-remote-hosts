@@ -1541,6 +1541,7 @@ export class BrowserHostHub {
   #officeGeneration = makeId('dsh-hub-office-generation')
   #listeners = new Set()
   #events = new Map()
+  #hostMembership = new AbortController()
   #baseUrl
   #baseOrigin
   #homeValue
@@ -1560,6 +1561,12 @@ export class BrowserHostHub {
 
   filePreviewCache() { return this.#filePreviewCache ??= new FilePreviewCache() }
   closeFilePreviews() { this.#filePreviewCache?.close() }
+
+  refreshHostSubscriptions() {
+    const previous = this.#hostMembership
+    this.#hostMembership = new AbortController()
+    previous.abort()
+  }
 
   constructor(options = {}) {
     if (!isRecord(options) || options.perHost === undefined) throw new TypeError('perHost carrier map is required')
@@ -2242,7 +2249,7 @@ export class BrowserHostHub {
   }
 
   async *#aggregateBaselineStream(endpoint, payload, signal, mapper, emptyValue, merge) {
-    const outerSignal = abortSignalOf(signal)
+    const outerSignal = AbortSignal.any([abortSignalOf(signal), this.#hostMembership.signal])
     const entries = this.#entries()
     if (entries.length === 0) {
       yield this.#encodeBrowser({ type: 'baseline', value: emptyValue() })
@@ -2450,7 +2457,7 @@ export class BrowserHostHub {
   }
 
   async *#eventsStream(payload, signal) {
-    const outerSignal = abortSignalOf(signal)
+    const outerSignal = AbortSignal.any([abortSignalOf(signal), this.#hostMembership.signal])
     const clientId = makeId('bff-client')
     const state = { clientId, mappings: new Map(), directoryRefresh: payload?.__directoryRefresh === true, pageId: typeof payload?.__pageId === 'string' && payload.__pageId.length > 0 && payload.__pageId.length <= 128 ? payload.__pageId : undefined }
     this.#events.set(clientId, state)
@@ -2823,6 +2830,7 @@ export function apply(ctx, options = {}) {
     const disposers = []
     try {
       if (options.registerBff !== false) disposers.push(registerBff(webRuntime, hub, { ...options, perHost }))
+      disposers.push(ctx.on('remote-hosts/host-added', () => hub.refreshHostSubscriptions()))
       disposers.push(registerHostInventory(webRuntime, perHost))
       hub.filePreviewCache()
       disposers.push(() => hub.closeFilePreviews())

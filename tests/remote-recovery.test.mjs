@@ -1,9 +1,12 @@
 // Public change history: docs/PUBLIC-CHANGES.md
+// 变更追溯：CHG-20261109-164800-question-presentation-2a54a838，答题卡长读连接被对端关闭。
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import test from 'node:test'
 import vm from 'node:vm'
 import { BrowserHostHub, createBrowserBootstrapScript, encodeCompositeId } from '../packages/browser-host-hub-rc1/src/index.js'
-import { wrapHostCarrier } from '../packages/runtime-interface/src/index.js'
+import { createInteractionPeerClient, wrapHostCarrier } from '../packages/runtime-interface/src/index.js'
+import { createRemoteHostControl } from '../packages/rc1-host-carriers/src/index.js'
 
 const version = '0.2.2-rc.5'
 const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -32,7 +35,7 @@ function channel() {
   }
 }
 function fixture(id) {
-  const events = [], controls = [], calls = []
+  const events = [], controls = [], workspaces = [], calls = []
   const carrier = wrapHostCarrier({ hostId: id, upstreamVersion: version, carrier: {
     async call(endpoint, _payload, signal) {
       if (endpoint !== 'session/list') {
@@ -46,11 +49,12 @@ function fixture(id) {
     async *open(endpoint, _payload, signal) {
       const stream = channel()
       if (endpoint === '$events') { events.push(stream); yield ready }
+      else if (endpoint === 'workspace/follow') workspaces.push(stream)
       else { assert.equal(endpoint, 'session/control'); controls.push(stream) }
       yield* stream.read(signal)
     },
   } })
-  return { carrier, calls, events, controls }
+  return { carrier, calls, events, controls, workspaces }
 }
 async function waitFor(check) {
   const deadline = Date.now() + 2000
@@ -79,6 +83,99 @@ function setup(t, ids, options = {}) {
   const read = page => hub.call('session/list', { args: { _request: {} }, __pageId: page })
   return { hosts, open, read, hub }
 }
+
+test('restoring a host renews every aggregate subscription and presents its pending question once', { timeout: 5000 }, async t => {
+  const local = fixture('local'), peer = fixture('peer'), perHost = new Map([['local', local.carrier]])
+  const { hub, open } = setup(t, [], { perHost })
+  const events = open('$events', 'offline').stream
+  const control = open('session/control', 'offline').stream
+  const workspace = open('workspace/follow', 'offline').stream
+  await events.next()
+  const oldControl = control.next(), oldWorkspace = workspace.next()
+  await waitFor(() => local.controls.length === 1 && local.workspaces.length === 1)
+  local.controls[0].push({ type: 'baseline', value: { projections: {} } })
+  local.workspaces[0].push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await Promise.all([oldControl, oldWorkspace])
+
+  const pending = { id: 'q1', sessionId: 's', kind: 'question', confirmed: true, request: { questions: [] } }
+  const snapshot = { runtimeEpoch: 'epoch', ownerInstanceId: 'owner', available: true, revision: 1, pending: [pending], resolved: [] }
+  let reads = 0
+  perHost.set('peer', { ...peer.carrier, interactions: {
+    async read(_query, signal) {
+      if (++reads <= 2) return snapshot
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      throw signal.reason
+    },
+  } })
+  hub.refreshHostSubscriptions()
+  for (const stream of [events, control, workspace]) assert.equal((await stream.next()).done, true)
+  const refreshed = open('$events', 'offline').stream
+  const frames = []
+  while (!frames.some(frame => frame.event === 'user-questions/request')) frames.push((await refreshed.next()).value)
+  await waitFor(() => reads === 3 && peer.events.length === 1)
+  peer.events[0].push({ type: 'emit', event: 'api-session/status', args: ['s', true] })
+  peer.events[0].push({ type: 'emit', event: 'barrier', args: [] })
+  while (!frames.some(frame => frame.event === 'barrier')) frames.push((await refreshed.next()).value)
+  const cards = frames.filter(frame => frame.event === 'user-questions/request')
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].agentId, encodeCompositeId('peer', 's'))
+  assert.deepEqual(frames.find(frame => frame.event === 'api-session/status')?.args, [cards[0].agentId, true])
+})
+
+test('a closed peer socket resumes the question reader on the same host and page', async t => {
+  const peer = fixture('peer'), pending = { id: 'q', sessionId: 's', kind: 'question', confirmed: true, request: { questions: [] } }
+  const snapshot = { protocolVersion: 1, runtimeEpoch: 'e', ownerInstanceId: 'o', available: true, revision: 1, pending: [], resolved: [] }
+  const server = createServer((req, res) => res.socket.destroy())
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  let reads = 0
+  const interactions = createInteractionPeerClient({
+    async call(method, query, signal) {
+      assert.equal(method, 'hostInteractions/v1/read')
+      switch (++reads) {
+        case 1: return { ok: true, value: snapshot }
+        case 2: return fetch('http://127.0.0.1:' + server.address().port, { method: 'POST', signal })
+        case 3:
+        case 4:
+          return { ok: true, value: { ...snapshot, revision: 2, pending: [pending] } }
+        default:
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+          throw signal.reason
+      }
+    },
+  })
+  const { open } = setup(t, [], { perHost: new Map([['peer', { ...peer.carrier, interactions }]]) })
+  const { life, stream } = open('$events', 'same-page')
+  const cards = []
+  const collected = (async () => {
+    for await (const frame of stream) if (frame.event === 'user-questions/request') cards.push(frame.agentId)
+  })()
+  try {
+    await waitFor(() => reads >= 5 && cards.length >= 1)
+    assert.deepEqual(cards, [encodeCompositeId('peer', 's')])
+  } finally {
+    life.abort()
+    await collected
+  }
+})
+
+test('host membership publishes after insertion, once per absence', async () => {
+  const perHost = new Map(), added = []
+  const lifetime = new AbortController()
+  const control = createRemoteHostControl({ perHost, seedTargets: [], lifetime: lifetime.signal, runtimeInterface: {},
+    onHostAdded: id => added.push(perHost.get(id)?.hostId) })
+  const target = { id: 'peer', alias: 'peer', configFile: 'config', localPort: 32000, remotePort: 3080 }
+  try {
+    await control.hydrate([target])
+    await control.hydrate([{ ...target, label: 'renamed' }])
+    await control.hydrate([{ ...target, localPort: 32001 }])
+    assert.deepEqual(added, ['peer'])
+    await control.disconnect('peer')
+    await control.hydrate([{ ...target, enabled: false }])
+    await control.hydrate([target])
+    assert.deepEqual(added, ['peer', 'peer'])
+  } finally { lifetime.abort() }
+})
 
 test('one shared directory read survives another page leaving', async t => {
   const { hosts: { peer }, open, read } = setup(t, ['peer'])

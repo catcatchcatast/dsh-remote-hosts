@@ -1,61 +1,69 @@
 // Public change history: docs/PUBLIC-CHANGES.md
+// CHG-20261125-095408-sidebar-hit-3a74d1f6：共用原侧栏的会话订阅，排序不变时保留工作区数组。
 import { createElement, useMemo, useState, useEffect } from 'react'
 
 const RECENCY = Symbol.for('dsh.runtime-interface.workspace-recency')
 const identity = value => value
 const adapters = new WeakMap()
 
-/** 只派生展示items：成员最新数字时间降序，同值及空组保原相对顺序。 */
-export function workspaceRecencySnapshot(snapshot, sessions) {
-  if (!Array.isArray(snapshot?.items) || snapshot.items.length < 2) return snapshot
-  const ranked = snapshot.items.map((workspace, index) => ({ workspace, index,
-    time: (workspace.sessionIds ?? []).reduce((latest, id) => {
-      const value = sessions?.byId?.[id]?.updatedAt
-      return Number.isFinite(value) ? Math.max(latest, value) : latest
-    }, -Infinity),
-  })).sort((a, b) => b.time - a.time || a.index - b.index)
-  if (ranked.every((row, index) => row.index === index)) return snapshot
-  return { ...snapshot, items: ranked.map(row => row.workspace) }
+/** Focus changes replace official session summaries without changing workspace recency. */
+export function createRecencyView() {
+  let source, summaries, times, view
+  return (snapshot, byId) => {
+    if (snapshot === source && byId === summaries) return view
+    const items = snapshot.items
+    let ordered = view?.items
+    if (items !== source?.items || byId !== summaries) {
+      const latest = items.map(workspace => workspace.sessionIds.reduce((time, id) => {
+        const updated = byId[id]?.updatedAt
+        return Number.isFinite(updated) && updated > time ? updated : time
+      }, -Infinity))
+      if (items !== source?.items || latest.some((time, i) => time !== times[i])) {
+        const order = items.map((_, i) => i).sort((a, b) => latest[b] - latest[a] || a - b)
+        if (order.every((index, i) => index === i)) ordered = items
+        else if (!ordered || ordered.length !== items.length || order.some((index, i) => items[index] !== ordered[i])) {
+          ordered = order.map(index => items[index])
+        }
+      }
+      times = latest
+    }
+    if (snapshot !== source || ordered !== view?.items) {
+      view = ordered === items ? snapshot : { ...snapshot, items: ordered }
+    }
+    source = snapshot
+    summaries = byId
+    return view
+  }
 }
 
 /** 保原entry/children/store授权。只恢复仍由本次拥有的component，不覆盖其它后装所有者。 */
-export function installWorkspaceRecency(entry) {
+export function installWorkspaceRecency(entry, sessionList) {
   const original = entry?.component
   if (typeof original !== 'function' || original[RECENCY]) return () => {}
   const previous = adapters.get(entry)
-  if (previous?.original === original) return previous.mount()
+  if (previous?.original === original) return previous.mount(sessionList)
   const mounted = new Set()
   let active = true
-  function RecencyProjection(props) {
-    const groupBy = props.useStore(state => state.groupBy)
-    const orderBy = props.useStore(state => state.orderBy)
-    const sessions = props.useSessions(identity)
-    const enabled = groupBy === 'workspace' && orderBy === 'updated'
-    const project = useMemo(() => {
-      const cache = new WeakMap()
-      return snapshot => {
-        if (!snapshot || typeof snapshot !== 'object') return snapshot
-        if (!cache.has(snapshot)) cache.set(snapshot, workspaceRecencySnapshot(snapshot, sessions))
-        return cache.get(snapshot)
-      }
-    }, [sessions])
-    const useWorkspaces = useMemo(() => function useRecencyWorkspaces(selector = identity, ...args) {
-      return props.useWorkspaces(snapshot => selector(project(snapshot)), ...args)
-    }, [props.useWorkspaces, project])
-    return createElement(original, enabled ? { ...props, useWorkspaces } : props)
-  }
   function WorkspaceRecency(props) {
     const [enabled, setEnabled] = useState(active)
+    const ranked = props.useStore(state => state.groupBy === 'workspace' && state.orderBy === 'updated')
+    const useWorkspaces = useMemo(() => {
+      const project = createRecencyView()
+      return function useRankedWorkspaces(selector = identity, ...args) {
+        return props.useWorkspaces(snapshot => selector(project(snapshot, sessionList.getSnapshot().byId)), ...args)
+      }
+    }, [props.useWorkspaces])
     useEffect(() => {
       mounted.add(setEnabled)
       setEnabled(active)
       return () => mounted.delete(setEnabled)
     }, [])
-    return createElement(enabled ? RecencyProjection : original, props)
+    return createElement(original, enabled && ranked ? { ...props, useWorkspaces } : props)
   }
   Object.defineProperty(WorkspaceRecency, RECENCY, { value: true })
-  // 本entry的React局部生存期：卸载立即撤掉投影订阅，复挂复用同一wrapper，既不层叠也不改Slot版本/队列。
-  function mount() {
+  // Hot reload restores the original slot and reuses the wrapper in any still-mounted view.
+  function mount(currentSessions) {
+    sessionList = currentSessions
     active = true
     entry.component = WorkspaceRecency
     for (const update of mounted) update(true)
@@ -66,5 +74,5 @@ export function installWorkspaceRecency(entry) {
     }
   }
   adapters.set(entry, { original, mount })
-  return mount()
+  return mount(sessionList)
 }

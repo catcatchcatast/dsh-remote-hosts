@@ -9,7 +9,9 @@ function quoted(value) {
 }
 
 export function workspaceHostStyles(hosts, selector, unknown, flat = false) {
-  const rules = [selector() + '::after{content:' + quoted(unknown) + ';order:1;flex:0 1 auto;min-inline-size:0;max-inline-size:112px;margin-inline-start:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none;}',
+  // CHG-20261125-095408-sidebar-hit-3a74d1f6：移动中的行保留官方点击处理，空包装层让鼠标命中可见行。
+  const rules = ['[data-sidebar-list-area] span:has(> [role="treeitem"][data-row-key]){pointer-events:none}[data-sidebar-list-area] span:has(> [role="treeitem"][data-row-key]) > *{pointer-events:auto}',
+    selector() + '::after{content:' + quoted(unknown) + ';order:1;flex:0 1 auto;min-inline-size:0;max-inline-size:112px;margin-inline-start:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none;}',
     selector() + '::before{content:"";order:2;width:7px;height:7px;border-radius:50%;flex:none;margin-inline-start:1px;background:var(--dsw-alias-label-tertiary,#777);pointer-events:none;}']
   // 原工作区分组行gap为6px、单列表为0；圆点原左距1px保持，未改原生row间距。
   // 旧版为名称在前、圆点在后，本地整体隐藏；分组模式order只作用于新增伪元素；flat规则单列在下方。
@@ -54,7 +56,7 @@ export function installWorkspaceHostLabels(ctx, labels) {
   ctx.slots.inject('shell.overlay', () => ctx.slots.inject('sidebar.workspaces.directoryFlow', () => {
     const entry = ctx.slots.entries('sidebar.workspaces').find(item => item.children?.['sidebar.workspaces.directoryFlow'])
     if (!entry?.store || typeof entry.component !== 'function') return () => {}
-    const restore = installWorkspaceRecency(entry)
+    const restore = installWorkspaceRecency(entry, ctx.get('sessions').list)
     let stop
     try { stop = ctx.slots.register({ name: 'shell.overlay', id: 'dsh-remote-hosts.workspace-host-labels', locale: NS, store: entry.store }, WorkspaceHostLabels) }
     catch (error) { restore(); throw error }

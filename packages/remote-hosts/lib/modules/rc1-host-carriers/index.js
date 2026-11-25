@@ -216,7 +216,7 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
   }
 }
 
-export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket, perHost, localCarrier, lifetime, runtimeInterface }) {
+export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket, perHost, localCarrier, lifetime, runtimeInterface, onHostAdded }) {
   const seed = (seedTargets ?? []).map(target => validateTarget(target))
   const hostLife = new Map()
   const lastError = new Map()
@@ -244,6 +244,7 @@ export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket,
 
   function attach(target) {
     if (target.enabled === false) return
+    const added = !perHost.has(target.id)
     stop(target.id)
     const life = new AbortController()
     const linked = () => life.abort()
@@ -278,6 +279,7 @@ export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket,
       interactions: createInteractionPeerClient(lazy),
     }
     perHost.set(target.id, carrier)
+    if (added) onHostAdded?.(target.id)
   }
 
   for (const target of live) attach(target)
@@ -392,6 +394,7 @@ export async function apply(ctx, config = {}) {
     localCarrier,
     lifetime: lifetime.signal,
     runtimeInterface,
+    onHostAdded: id => ctx.emit('remote-hosts/host-added', id),
   }))
   ctx.effect(() => () => lifetime.abort(), 'rc1-host-carriers: close owned transports')
 }

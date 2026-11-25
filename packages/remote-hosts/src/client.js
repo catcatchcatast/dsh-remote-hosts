@@ -38,5 +38,6 @@ export function apply(ctx) {
   ctx.provide('remoteWorkspaceHostLabels', labels)
   ctx.inject(['workspaces', 'sessions'], scope => { scope.effect(() => labels.watchInventory(scope.get('workspaces').list, { sessions: scope.get('sessions').list }), 'remote-hosts: visible workspace Host inventory') })
   ctx.inject(settings.inject, scope => { scope.plugin(settings) })
-  ctx.inject(['slots', 'locale'], scope => { installWorkspaceHostLabels(scope, labels) })
+  // CHG-20261125-095408-sidebar-hit-3a74d1f6：使用官方会话目录快照。
+  ctx.inject(['slots', 'locale', 'sessions'], scope => { installWorkspaceHostLabels(scope, labels) })
 }

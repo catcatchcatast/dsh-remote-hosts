@@ -1,4 +1,5 @@
 // Public change history: docs/PUBLIC-CHANGES.md
+// 变更追溯：CHG-20261109-164800-question-presentation-2a54a838，对端关闭长读时复用连接恢复。
 
 /**
  * Stable stream-failure vocabulary owned by the runtime boundary.
@@ -97,6 +98,7 @@ const TRANSPORT_REASONS = new Map([
   ['ABORT_ERR', 'aborted'],
   ['ERR_CANCELED', 'aborted'],
   ['ECONNRESET', 'transport-disconnected'],
+  ['UND_ERR_SOCKET', 'transport-disconnected'],
   ['EPIPE', 'transport-disconnected'],
   ['ERR_STREAM_PREMATURE_CLOSE', 'transport-disconnected'],
   ['ECONNREFUSED', 'connect-failed'],

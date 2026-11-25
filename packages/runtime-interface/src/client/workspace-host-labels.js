@@ -1,7 +1,12 @@
 // Public change history: docs/PUBLIC-CHANGES.md
+// CHG-20261125-095408-sidebar-hit-3a74d1f6：库存只关心成员变化；本机身份无需逐条解码。
+function encodeHost(hostId) {
+  if (typeof hostId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(hostId)) throw new TypeError('HOST_ID_INVALID')
+  return btoa(hostId).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+const localPrefix = 'rh1.' + encodeHost('local') + '.'
 function hostRowSelector(kind, hostId) {
-  if (hostId !== undefined && (typeof hostId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(hostId))) throw new TypeError('HOST_ID_INVALID')
-  const host = hostId === undefined ? '' : btoa(hostId).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '') + '.'
+  const host = hostId === undefined ? '' : encodeHost(hostId) + '.'
   return `[role="treeitem"][data-row-key^="${kind}:rh1.${host}"]`
 }
 
@@ -10,15 +15,23 @@ export const sessionHostSelector = hostId => hostRowSelector('session', hostId)
 
 /** 官方复合工作区身份只在接口叶解释；原生本地ID和未知形状不触发库存读取。 */
 function hasRemoteIdentity(id) {
-  const parts = typeof id === 'string' ? id.split('.') : []
-  if (parts.length !== 3 || parts[0] !== 'rh1' || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false
+  if (typeof id !== 'string' || !id.startsWith('rh1.') || id.startsWith(localPrefix)) return false
+  const parts = id.split('.')
+  if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false
   try {
     const hostId = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))
-    return hostId !== 'local' && workspaceHostSelector(hostId).includes('rh1.' + parts[1] + '.')
+    return encodeHost(hostId) === parts[1]
   } catch { return false }
 }
-function hasRemoteWorkspace(snapshot) {
-  return (Array.isArray(snapshot?.items) ? snapshot.items : []).some(item => hasRemoteIdentity(item?.workspaceId))
+function hasRemoteMember(getId) {
+  let previous, found = false
+  return items => {
+    if (items !== previous) {
+      previous = items
+      found = Array.isArray(items) && items.some(item => hasRemoteIdentity(getId(item)))
+    }
+    return found
+  }
 }
 
 /** 名称和状态共享一份有界显示投影；只读既有认证库存，不触发业务连接。 */
@@ -65,8 +78,10 @@ export function createWorkspaceHostLabels(initialHosts) {
       const cancel = environment.clearTimeout ?? globalThis.clearTimeout
       let stopped = false, pending, timer, epoch = 0
       const sessions = environment.sessions
-      const remoteSession = () => { const ids = sessions?.getSnapshot()?.ids; return Array.isArray(ids) && ids.some(hasRemoteIdentity) }
-      const eligible = () => !stopped && document?.visibilityState === 'visible' && statusViews === 0 && pendingStatus === 0 && (hasRemoteWorkspace(workspaces.getSnapshot()) || remoteSession())
+      const workspaceHasRemote = hasRemoteMember(item => item?.workspaceId)
+      const sessionHasRemote = hasRemoteMember(id => id)
+      const eligible = () => !stopped && document?.visibilityState === 'visible' && statusViews === 0 && pendingStatus === 0 &&
+        (workspaceHasRemote(workspaces.getSnapshot()?.items) || sessionHasRemote(sessions?.getSnapshot()?.ids))
       const clearTimer = () => { if (timer !== undefined) { cancel(timer); timer = undefined } }
       async function refresh() {
         if (!eligible() || pending) return
