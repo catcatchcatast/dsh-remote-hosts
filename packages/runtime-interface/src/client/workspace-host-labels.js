@@ -14,7 +14,7 @@ export const workspaceHostSelector = hostId => hostRowSelector('workspace', host
 export const sessionHostSelector = hostId => hostRowSelector('session', hostId)
 
 /** 官方复合工作区身份只在接口叶解释；原生本地ID和未知形状不触发库存读取。 */
-function hasRemoteIdentity(id) {
+export function hasRemoteIdentity(id) {
   if (typeof id !== 'string' || !id.startsWith('rh1.') || id.startsWith(localPrefix)) return false
   const parts = id.split('.')
   if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false

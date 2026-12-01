@@ -1,6 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { copyFile, unlink } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 
 function ffmpeg(args, signal) {
   return new Promise((resolve, reject) => {
@@ -27,7 +28,20 @@ export async function convertPreviewVideo(input, output, signal, forceTranscode 
   }
 }
 
+function resolveAsarEnginePackage(kitEntry) {
+  const fromKit = createRequire(kitEntry)
+  return name => {
+    const manifest = fromKit.resolve(`${name}/package.json`)
+    return name === '@deepseek-ai/libreoffice-kit-wasm' ? manifest : manifest.replace(/\.asar(?=[\\/]|$)/, '.asar.unpacked')
+  }
+}
+
 export async function convertPreviewOffice(input, output, extension, bytes, signal) {
+  let resolveEnginePackage
+  try {
+    const kitEntry = import.meta.resolve('@deepseek-ai/libreoffice-kit')
+    if (kitEntry.includes('.asar')) resolveEnginePackage = resolveAsarEnginePackage(kitEntry)
+  } catch { /* fall back to default kit resolution when resolve is unavailable */ }
   const { createConverter } = await import('@deepseek-ai/libreoffice-kit')
   const staged = output + '.' + extension
   let converter
@@ -35,7 +49,8 @@ export async function convertPreviewOffice(input, output, extension, bytes, sign
     await copyFile(input, staged)
     signal.throwIfAborted()
     converter = await createConverter({ maxInputBytes: Math.max(1, bytes), maxOutputBytes: Number.MAX_SAFE_INTEGER,
-      maxUncompressedBytes: Number.MAX_SAFE_INTEGER, maxArchiveEntries: Number.MAX_SAFE_INTEGER })
+      maxUncompressedBytes: Number.MAX_SAFE_INTEGER, maxArchiveEntries: Number.MAX_SAFE_INTEGER,
+      ...(resolveEnginePackage ? { resolveEnginePackage } : {}) })
     const result = await converter.render({ inputPath: staged, outputPath: output }, signal)
     return { type: 'application/pdf', missingFonts: result.missingFonts }
   } finally {

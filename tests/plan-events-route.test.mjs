@@ -75,8 +75,10 @@ test('browser bootstrap accepts the exact official plan request and forwards it 
  assert.equal(new URL(calls[0].input).pathname,'/api/browser-host-hub-rc1/session/events')
  assert.deepEqual(JSON.parse(calls[0].init.body).payload,{...payload,__hostId:'local'})
 })
-test('the already-deployed Antigravity quota route keeps owning-Host identity routing',async()=>{
- const f=fixture();const result=await f.hub.call('antigravityAcp/quota',{args:{request:{sessionId:encodeCompositeId('remote-test','quota-session')}}})
- assert.equal(result.ok,true);assert.equal(f.calls[0].host,'remote-test')
- assert.equal(f.calls[0].payload.args.request.sessionId,'quota-session')
+test('removed legacy Antigravity quota route is rejected as not allowlisted',async()=>{
+ const f=fixture()
+ await assert.rejects(
+  ()=>f.hub.call('antigravityAcp/quota',{args:{request:{sessionId:encodeCompositeId('remote-test','quota-session')}}}),
+  err=>err?.code==='browser-host-hub-rc1/endpoint-not-allowed'
+ )
 })

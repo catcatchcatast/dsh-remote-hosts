@@ -225,6 +225,336 @@ window.__ModuleLoader__.load({
 			}, "remote-hosts: official workspace add Host selection");
 		}
 		//#endregion
+		//#region ../runtime-interface/src/client/workspace-host-labels.js
+		function encodeHost(hostId) {
+			if (typeof hostId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(hostId)) throw new TypeError("HOST_ID_INVALID");
+			return btoa(hostId).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+		}
+		const localPrefix = "rh1." + encodeHost("local") + ".";
+		function hostRowSelector(kind, hostId) {
+			return `[role="treeitem"][data-row-key^="${kind}:rh1.${hostId === void 0 ? "" : encodeHost(hostId) + "."}"]`;
+		}
+		const workspaceHostSelector = (hostId) => hostRowSelector("workspace", hostId);
+		const sessionHostSelector = (hostId) => hostRowSelector("session", hostId);
+		/** 官方复合工作区身份只在接口叶解释；原生本地ID和未知形状不触发库存读取。 */
+		function hasRemoteIdentity(id) {
+			if (typeof id !== "string" || !id.startsWith("rh1.") || id.startsWith(localPrefix)) return false;
+			const parts = id.split(".");
+			if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false;
+			try {
+				return encodeHost(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"))) === parts[1];
+			} catch {
+				return false;
+			}
+		}
+		function hasRemoteMember(getId) {
+			let previous, found = false;
+			return (items) => {
+				if (items !== previous) {
+					previous = items;
+					found = Array.isArray(items) && items.some((item) => hasRemoteIdentity(getId(item)));
+				}
+				return found;
+			};
+		}
+		/** 名称和状态共享一份有界显示投影；只读既有认证库存，不触发业务连接。 */
+		function createWorkspaceHostLabels(initialHosts) {
+			const listeners = /* @__PURE__ */ new Set();
+			let statusViews = 0;
+			let pendingStatus = 0;
+			let inventory;
+			const normalize = (hosts) => Object.freeze([...new Map((Array.isArray(hosts) ? hosts : []).flatMap((host) => {
+				const hostId = host?.hostId ?? host?.id;
+				try {
+					workspaceHostSelector(hostId);
+				} catch {
+					return [];
+				}
+				if (typeof hostId !== "string") return [];
+				return [[hostId, Object.freeze({
+					hostId,
+					label: typeof host.label === "string" && host.label.trim() ? host.label : hostId,
+					state: typeof host.state === "string" ? host.state : "unknown"
+				})]];
+			})).values()]);
+			let roster = normalize(initialHosts);
+			const observe = (hosts) => {
+				const next = normalize(hosts);
+				if (next.length === roster.length && next.every((host, i) => host.hostId === roster[i].hostId && host.label === roster[i].label && host.state === roster[i].state)) return;
+				roster = next;
+				for (const listener of [...listeners]) try {
+					listener();
+				} catch {}
+			};
+			return Object.freeze({
+				getSnapshot: () => roster,
+				subscribe(fn) {
+					listeners.add(fn);
+					return () => listeners.delete(fn);
+				},
+				workspaceHostSelector,
+				sessionHostSelector,
+				managementClient(api) {
+					return Object.freeze({
+						...api,
+						mountStatusView() {
+							statusViews++;
+							inventory?.sync();
+							let active = true;
+							return () => {
+								if (active) {
+									active = false;
+									statusViews--;
+									inventory?.sync();
+								}
+							};
+						},
+						async call(...args) {
+							const status = args[0] === "status";
+							if (status) {
+								pendingStatus++;
+								inventory?.sync();
+							}
+							try {
+								const result = await api.call(...args);
+								if (Array.isArray(result.hosts)) observe(result.hosts);
+								return result;
+							} catch (error) {
+								if (args[0] === "status") observe(roster.map((host) => ({
+									...host,
+									state: "unknown"
+								})));
+								throw error;
+							} finally {
+								if (status) {
+									pendingStatus--;
+									inventory?.sync();
+								}
+							}
+						}
+					});
+				},
+				watchInventory(workspaces, environment = {}) {
+					if (inventory) throw new Error("WORKSPACE_HOST_INVENTORY_ALREADY_BOUND");
+					const document = environment.document ?? globalThis.document;
+					const read = environment.fetch ?? globalThis.fetch;
+					const later = environment.setTimeout ?? globalThis.setTimeout;
+					const cancel = environment.clearTimeout ?? globalThis.clearTimeout;
+					let stopped = false, pending, timer, epoch = 0;
+					const sessions = environment.sessions;
+					const workspaceHasRemote = hasRemoteMember((item) => item?.workspaceId);
+					const sessionHasRemote = hasRemoteMember((id) => id);
+					const eligible = () => !stopped && document?.visibilityState === "visible" && statusViews === 0 && pendingStatus === 0 && (workspaceHasRemote(workspaces.getSnapshot()?.items) || sessionHasRemote(sessions?.getSnapshot()?.ids));
+					const clearTimer = () => {
+						if (timer !== void 0) {
+							cancel(timer);
+							timer = void 0;
+						}
+					};
+					async function refresh() {
+						if (!eligible() || pending) return;
+						const request = {
+							controller: new AbortController(),
+							epoch
+						};
+						pending = request;
+						try {
+							const response = await read("/api/browser-host-hub-rc1/host-inventory", {
+								method: "GET",
+								credentials: "same-origin",
+								headers: { Accept: "application/json" },
+								signal: request.controller.signal
+							});
+							if (!response.ok) throw new Error("HOST_INVENTORY_UNAVAILABLE");
+							const value = await response.json(), seen = /* @__PURE__ */ new Set();
+							if (!Array.isArray(value?.hosts) || value.hosts.some((host) => {
+								if (!host || typeof host.hostId !== "string" || typeof host.label !== "string" || !host.label.trim() || typeof host.state !== "string" || seen.has(host.hostId)) return true;
+								try {
+									workspaceHostSelector(host.hostId);
+								} catch {
+									return true;
+								}
+								seen.add(host.hostId);
+								return false;
+							})) throw new Error("HOST_INVENTORY_INVALID");
+							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) {
+								const ids = new Set(value.hosts.map((host) => host.hostId));
+								observe([...value.hosts, ...roster.filter((host) => !ids.has(host.hostId)).map((host) => ({
+									...host,
+									state: "unknown"
+								}))]);
+							}
+						} catch {
+							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) observe(roster.map((host) => ({
+								...host,
+								state: "unknown"
+							})));
+						} finally {
+							if (pending === request) pending = void 0;
+							if (eligible()) if (request.controller.signal.aborted) refresh();
+							else timer = later(() => {
+								timer = void 0;
+								refresh();
+							}, 4e3);
+						}
+					}
+					function sync() {
+						if (!eligible()) {
+							epoch++;
+							clearTimer();
+							pending?.controller.abort();
+							return;
+						}
+						if (!pending && timer === void 0) refresh();
+					}
+					const owner = { sync };
+					inventory = owner;
+					const stopWorkspaces = workspaces.subscribe(sync);
+					const stopSessions = sessions?.subscribe(sync);
+					document?.addEventListener("visibilitychange", sync);
+					sync();
+					return () => {
+						if (stopped) return;
+						stopped = true;
+						epoch++;
+						clearTimer();
+						pending?.controller.abort();
+						stopWorkspaces();
+						stopSessions?.();
+						document?.removeEventListener("visibilitychange", sync);
+						if (inventory === owner) inventory = void 0;
+					};
+				}
+			});
+		}
+		//#endregion
+		//#region src/file-tab-menu.js
+		const NS$3 = "remote-hosts.file-tab-menu";
+		function fileTabSession(tab) {
+			return fileAddressSession(tab.contentId);
+		}
+		function fileAddressSession(address) {
+			const match = /^dsh-resource:\/\/file\/session\/([^/]+)\//.exec(address);
+			if (!match) return;
+			try {
+				return decodeURIComponent(match[1]);
+			} catch {
+				return;
+			}
+		}
+		function installFileTabMenu(ctx) {
+			const notice = (0, _deepseek_ai_dsh_client_store.createSnapshotStore)(null), lifetime = new AbortController();
+			ctx.effect(() => () => {
+				lifetime.abort();
+				notice.set(null);
+			});
+			ctx.effect(() => ctx.locale.register(NS$3, {
+				zh: {
+					reveal: "打开所在文件夹",
+					open: "用默认方式打开",
+					failed: "文件打开失败"
+				},
+				en: {
+					reveal: "Open containing folder",
+					open: "Open with default application",
+					failed: "Could not open file"
+				}
+			}));
+			ctx.slots.inject("shell.overlay", () => ctx.slots.register({
+				name: "shell.overlay",
+				id: "file-tab-open-error",
+				locale: NS$3
+			}, ({ t }) => {
+				const value = (0, react.useSyncExternalStore)(notice.subscribe, notice.getSnapshot);
+				return value ? (0, react.createElement)(_deepseek_ai_dsh_client_ui_primitives.Toast, {
+					key: value,
+					text: t("failed"),
+					onDone: () => notice.set(null)
+				}) : null;
+			}));
+			function FileItem({ tab, dismiss, t, action, sessionId }) {
+				const source = ctx.get("resources").source(tab.contentId);
+				const resource = (0, react.useSyncExternalStore)(source.subscribe, source.getSnapshot);
+				return (0, react.createElement)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton, {
+					disabled: resource.status !== "live",
+					icon: (0, react.createElement)(action === "reveal" ? _deepseek_ai_dsh_client_ui_primitives.IconFolderOpenOutlineRegular : _deepseek_ai_dsh_client_ui_primitives.IconRightUpOutlineRegular),
+					onSelect() {
+						dismiss();
+						fetch("/api/remote-hosts/file-preview", {
+							method: "POST",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({
+								sessionId,
+								path: resource.value.absolutePath,
+								action
+							}),
+							signal: lifetime.signal
+						}).then(async (response) => {
+							if (!response.ok || !(await response.json()).opened) throw new Error("File open failed");
+						}).catch(() => {
+							if (!lifetime.signal.aborted) notice.set(Date.now());
+						});
+					}
+				}, t(action));
+			}
+			ctx.slots.inject("sidebar.right.tab.menu.item", () => {
+				const stops = ["reveal", "open"].map((action, index) => ctx.slots.register({
+					name: "sidebar.right.tab.menu.item",
+					id: "remote-file-" + action,
+					order: 100 + index,
+					locale: NS$3
+				}, (props) => {
+					const sessionId = fileTabSession(props.tab);
+					return sessionId ? (0, react.createElement)(FileItem, {
+						...props,
+						action,
+						sessionId
+					}) : null;
+				}));
+				return () => {
+					for (const stop of stops) stop();
+				};
+			});
+		}
+		//#endregion
+		//#region src/chat-file-images.js
+		function forSession(images) {
+			const sessionId = fileAddressSession(images?.resourceAddress?.("."));
+			if (!hasRemoteIdentity(sessionId)) return images;
+			return {
+				...images,
+				resolve(path) {
+					const src = images.resolve(path);
+					if (!src) return src;
+					const url = new URL(src, document.baseURI);
+					if (url.pathname !== "/api/file" || !url.searchParams.has("path")) return src;
+					url.pathname = "/api/remote-hosts/file-preview";
+					url.searchParams.set("sessionId", sessionId);
+					return url.href;
+				}
+			};
+		}
+		function installChatFileImages(ctx) {
+			ctx.slots.inject("conversation.chat.node", () => {
+				const entry = ctx.slots.entries("conversation.chat.flow").find((item) => item.children?.["conversation.chat.node"]);
+				if (!entry?.component) return;
+				const OfficialFlow = entry.component;
+				function ChatFileImages(props) {
+					const delegate = (0, _deepseek_ai_dsh_client_ui_primitives.useMarkdownDelegate)();
+					const images = (0, react.useMemo)(() => forSession(delegate.fileImages), [delegate.fileImages]);
+					const flow = (0, react.createElement)(OfficialFlow, props);
+					return images === delegate.fileImages ? flow : (0, react.createElement)(_deepseek_ai_dsh_client_ui_primitives.MarkdownDelegateProvider, {
+						...delegate,
+						fileImages: images
+					}, flow);
+				}
+				entry.component = ChatFileImages;
+				return () => {
+					if (entry.component === ChatFileImages) entry.component = OfficialFlow;
+				};
+			});
+		}
+		//#endregion
 		//#region src/prepare-preview.js
 		async function preparePreview(request, signal) {
 			const response = await fetch("/api/remote-hosts/file-preview", {
@@ -476,90 +806,461 @@ window.__ModuleLoader__.load({
 			}, HtmlPreview)));
 		}
 		//#endregion
-		//#region src/file-tab-menu.js
-		const NS$3 = "remote-hosts.file-tab-menu";
-		function fileTabSession(tab) {
-			const match = /^dsh-resource:\/\/file\/session\/([^/]+)\//.exec(tab.contentId);
-			if (!match) return;
+		//#region src/chat-file-links.js
+		/** Parse a `file:` URI into a Host file path and optional 1-based line number. */
+		function parseFileUri(href) {
+			if (typeof href !== "string" || !/^file:/i.test(href.trim())) return void 0;
+			let url;
 			try {
-				return decodeURIComponent(match[1]);
+				url = new URL(href.trim());
 			} catch {
 				return;
 			}
-		}
-		function installFileTabMenu(ctx) {
-			const notice = (0, _deepseek_ai_dsh_client_store.createSnapshotStore)(null), lifetime = new AbortController();
-			ctx.effect(() => () => {
-				lifetime.abort();
-				notice.set(null);
-			});
-			ctx.effect(() => ctx.locale.register(NS$3, {
-				zh: {
-					reveal: "打开所在文件夹",
-					open: "用默认方式打开",
-					failed: "文件打开失败"
-				},
-				en: {
-					reveal: "Open containing folder",
-					open: "Open with default application",
-					failed: "Could not open file"
-				}
-			}));
-			ctx.slots.inject("shell.overlay", () => ctx.slots.register({
-				name: "shell.overlay",
-				id: "file-tab-open-error",
-				locale: NS$3
-			}, ({ t }) => {
-				const value = (0, react.useSyncExternalStore)(notice.subscribe, notice.getSnapshot);
-				return value ? (0, react.createElement)(_deepseek_ai_dsh_client_ui_primitives.Toast, {
-					key: value,
-					text: t("failed"),
-					onDone: () => notice.set(null)
-				}) : null;
-			}));
-			function FileItem({ tab, dismiss, t, action, sessionId }) {
-				const source = ctx.get("resources").source(tab.contentId);
-				const resource = (0, react.useSyncExternalStore)(source.subscribe, source.getSnapshot);
-				return (0, react.createElement)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton, {
-					disabled: resource.status !== "live",
-					icon: (0, react.createElement)(action === "reveal" ? _deepseek_ai_dsh_client_ui_primitives.IconFolderOpenOutlineRegular : _deepseek_ai_dsh_client_ui_primitives.IconRightUpOutlineRegular),
-					onSelect() {
-						dismiss();
-						fetch("/api/remote-hosts/file-preview", {
-							method: "POST",
-							headers: { "content-type": "application/json" },
-							body: JSON.stringify({
-								sessionId,
-								path: resource.value.absolutePath,
-								action
-							}),
-							signal: lifetime.signal
-						}).then(async (response) => {
-							if (!response.ok || !(await response.json()).opened) throw new Error("File open failed");
-						}).catch(() => {
-							if (!lifetime.signal.aborted) notice.set(Date.now());
-						});
-					}
-				}, t(action));
+			if (url.protocol !== "file:" || url.search !== "") return void 0;
+			const host = url.hostname;
+			let pathname;
+			try {
+				pathname = decodeURIComponent(url.pathname);
+			} catch {
+				return;
 			}
-			ctx.slots.inject("sidebar.right.tab.menu.item", () => {
-				const stops = ["reveal", "open"].map((action, index) => ctx.slots.register({
-					name: "sidebar.right.tab.menu.item",
-					id: "remote-file-" + action,
-					order: 100 + index,
-					locale: NS$3
-				}, (props) => {
-					const sessionId = fileTabSession(props.tab);
-					return sessionId ? (0, react.createElement)(FileItem, {
-						...props,
-						action,
-						sessionId
-					}) : null;
-				}));
+			if (!pathname || /[\u0000-\u001f\u007f]/.test(pathname)) return void 0;
+			let path;
+			if (host && host.toLowerCase() !== "localhost") {
+				if (/[\u0000-\u001f\u007f]/.test(host)) return void 0;
+				path = `//${host}${pathname.startsWith("/") ? pathname : "/" + pathname}`;
+			} else if (/^\/[A-Za-z]:\//.test(pathname)) path = pathname.slice(1);
+			else path = pathname;
+			const suffixMatch = url.hash === "" ? /:(\d+)(?::\d+|-(\d+))?$/.exec(path) : null;
+			if (suffixMatch !== null) path = path.slice(0, -suffixMatch[0].length);
+			if (!path) return void 0;
+			const lineMatch = suffixMatch ?? (url.hash ? /^#L(\d+)(?:-L(\d+))?$/.exec(url.hash) : null);
+			if (lineMatch === null) return { path };
+			const start = Number(lineMatch[1]);
+			const end = lineMatch[2] === void 0 ? start : Number(lineMatch[2]);
+			return !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start ? { path } : {
+				path,
+				line: start
+			};
+		}
+		/** Handle clicks on `file:` anchors inside a Chat flow via the Session's official `openFile`. */
+		function handleChatFileLinkClick(event, container, openFile) {
+			if (!event || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
+			if (typeof openFile !== "function") return false;
+			const anchor = event.target?.closest?.("a[href]");
+			if (!anchor || container && typeof container.contains === "function" && !container.contains(anchor)) return false;
+			const parsed = parseFileUri(anchor.getAttribute?.("href"));
+			if (parsed === void 0) return false;
+			event.preventDefault?.();
+			openFile(parsed.path, parsed.line === void 0 ? void 0 : { line: parsed.line });
+			return true;
+		}
+		/** Route `file:` links inside official chat markdown to the Session's right-sidebar `openFile`. */
+		function installChatFileLinks(ctx) {
+			ctx.slots.inject("conversation.chat.node", () => {
+				const entry = ctx.slots.entries("conversation.chat.flow").find((item) => item.children?.["conversation.chat.node"]);
+				if (!entry?.component) return;
+				const OfficialFlow = entry.component;
+				function ChatFileLinks(props) {
+					const anchorRef = (0, react.useRef)(null);
+					const openFileRef = (0, react.useRef)(void 0);
+					openFileRef.current = props?.openFile;
+					(0, react.useEffect)(() => {
+						const container = anchorRef.current?.closest?.("[data-chat-flow]") ?? anchorRef.current?.parentElement;
+						if (!container || typeof container.addEventListener !== "function") return;
+						const onClick = (event) => {
+							handleChatFileLinkClick(event, container, openFileRef.current);
+						};
+						container.addEventListener("click", onClick);
+						return () => {
+							container.removeEventListener("click", onClick);
+						};
+					}, []);
+					return (0, react.createElement)(react.Fragment, null, (0, react.createElement)(OfficialFlow, props), (0, react.createElement)("span", {
+						ref: anchorRef,
+						hidden: true,
+						"aria-hidden": "true",
+						style: { display: "none" }
+					}));
+				}
+				entry.component = ChatFileLinks;
 				return () => {
-					for (const stop of stops) stop();
+					if (entry.component === ChatFileLinks) entry.component = OfficialFlow;
 				};
 			});
+		}
+		//#endregion
+		//#region src/excel-format-compat.js
+		const FORMAT_CELL_RE = /function\s+([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\{\2\.ht===void 0&&\(\2\.ht=typeof \2\.v===?[`'"]number[`'"]\?2:typeof \2\.v===?[`'"]boolean[`'"]\?0:1\),\2\.ct===void 0&&\(\2\.ct=\{fa:\3,t:typeof \2\.v===?[`'"]number[`'"]\?[`'"]n[`'"]:typeof \2\.v===?[`'"]boolean[`'"]\?[`'"]b[`'"]:[`'"]s[`'"]\}\);(?:let|var|const)\s+([A-Za-z_$][\w$]*)=typeof \2\.v===?[`'"]number[`'"]\?([A-Za-z_$][\w$]*)\(\3,\2\.v\):\2\.v;return \2\.m=\4===void 0\?(?:``|""|''):String\(\4\),\2\}/;
+		/**
+		* Normalize mixed decimal masks (e.g. `.00####`, `.##`) into an exact fixed-zero
+		* decimal mask for `value` so SheetJS/FortuneSheet SSF formats the number accurately
+		* without throwing `unsupported format`.
+		*/
+		function normalizeMixedFractionFormat(format, value) {
+			if (typeof format !== "string" || !format || typeof value !== "number" || !Number.isFinite(value)) return;
+			const sections = [];
+			let start = 0;
+			let inQuote = false;
+			let inBracket = false;
+			for (let i = 0; i < format.length; i += 1) {
+				const ch = format[i];
+				if (inQuote) {
+					if (ch === "\"") inQuote = false;
+					continue;
+				}
+				if (inBracket) {
+					if (ch === "]") inBracket = false;
+					continue;
+				}
+				if (ch === "\\" || ch === "_" || ch === "*") {
+					i += 1;
+					continue;
+				}
+				if (ch === "\"") {
+					inQuote = true;
+					continue;
+				}
+				if (ch === "[") {
+					inBracket = true;
+					continue;
+				}
+				if (ch === ";") {
+					sections.push(format.slice(start, i));
+					start = i + 1;
+				}
+			}
+			sections.push(format.slice(start));
+			let changed = false;
+			const normalizedSections = sections.map((section) => {
+				let pctCount = 0;
+				let fracStart = -1;
+				let fracEnd = -1;
+				let trailingCommas = 0;
+				let q = false;
+				let b = false;
+				for (let i = 0; i < section.length; i += 1) {
+					const ch = section[i];
+					if (q) {
+						if (ch === "\"") q = false;
+						continue;
+					}
+					if (b) {
+						if (ch === "]") b = false;
+						continue;
+					}
+					if (ch === "\\" || ch === "_" || ch === "*") {
+						i += 1;
+						continue;
+					}
+					if (ch === "\"") {
+						q = true;
+						continue;
+					}
+					if (ch === "[") {
+						b = true;
+						continue;
+					}
+					if (ch === "%") {
+						pctCount += 1;
+						continue;
+					}
+					if (ch === "." && fracStart === -1) {
+						let j = i + 1;
+						while (j < section.length && (section[j] === "0" || section[j] === "#" || section[j] === "?")) j += 1;
+						if (j > i + 1) {
+							fracStart = i;
+							fracEnd = j;
+							let k = j;
+							while (k < section.length && section[k] === ",") {
+								trailingCommas += 1;
+								k += 1;
+							}
+							i = j - 1;
+						}
+					}
+				}
+				if (fracStart === -1) return section;
+				const fracMask = section.slice(fracStart + 1, fracEnd);
+				if (!fracMask.includes("#") && !fracMask.includes("?")) return section;
+				let minFrac = 0;
+				for (let i = 0; i < fracMask.length; i += 1) if (fracMask[i] === "0") minFrac = i + 1;
+				const maxFrac = fracMask.length;
+				let scaled = Math.abs(value);
+				if (pctCount > 0) scaled *= Math.pow(100, pctCount);
+				if (trailingCommas > 0) scaled /= Math.pow(1e3, trailingCommas);
+				let chosen = minFrac;
+				if (Number.isFinite(scaled) && scaled < 0x38d7ea4c68000 && maxFrac <= 20) {
+					const fixed = scaled.toFixed(maxFrac);
+					const dot = fixed.indexOf(".");
+					if (dot !== -1) {
+						let end = fixed.length;
+						while (end > dot + 1 && fixed[end - 1] === "0") end -= 1;
+						const actualFrac = end - (dot + 1);
+						chosen = Math.max(minFrac, Math.min(maxFrac, actualFrac));
+					}
+				}
+				changed = true;
+				const replacement = chosen > 0 ? "." + "0".repeat(chosen) : "";
+				return section.slice(0, fracStart) + replacement + section.slice(fracEnd);
+			});
+			return changed ? normalizedSections.join(";") : void 0;
+		}
+		/**
+		* Format a numeric Excel cell safely:
+		* 1. Official SSF format as-is.
+		* 2. On error, normalize mixed decimal masks (e.g. `¥#,##0.00####`) and re-run SSF.
+		* 3. On any remaining error, fall back to SSF `General` (or `String(value)`).
+		*/
+		function safeFormatExcelNumber(formatNumber, numberFormat, value) {
+			try {
+				return {
+					text: formatNumber(numberFormat, value),
+					format: numberFormat
+				};
+			} catch {}
+			const normalized = normalizeMixedFractionFormat(numberFormat, value);
+			if (normalized !== void 0) try {
+				return {
+					text: formatNumber(normalized, value),
+					format: normalized
+				};
+			} catch {}
+			try {
+				return {
+					text: formatNumber("General", value),
+					format: "General"
+				};
+			} catch {
+				return {
+					text: String(value),
+					format: "General"
+				};
+			}
+		}
+		function buildWorkerHelperSource() {
+			return `const __dshExcelSafeFmt__=(()=>{${normalizeMixedFractionFormat.toString().replace(/^export\s+/, "")};${safeFormatExcelNumber.toString().replace(/^export\s+/, "")};return ${safeFormatExcelNumber.name || "safeFormatExcelNumber"}})();`;
+		}
+		/**
+		* Patch the official `dsh-excel` Worker bundle so unsupported Excel number formats
+		* cannot crash the entire workbook preview.
+		*/
+		function patchExcelWorkerSource(source) {
+			if (typeof source !== "string" || source.includes("__dshExcelSafeFmt__") || !source.includes("unsupported format |")) return source;
+			const match = FORMAT_CELL_RE.exec(source);
+			if (match === null) return source;
+			const [full, fnName, cellVar, fmtVar, outVar, ssfFn] = match;
+			const replacement = `${buildWorkerHelperSource()}function ${fnName}(${cellVar},${fmtVar}){${cellVar}.ht===void 0&&(${cellVar}.ht=typeof ${cellVar}.v=="number"?2:typeof ${cellVar}.v=="boolean"?0:1);let ${outVar}=${cellVar}.v,__dshFa=${fmtVar};if(typeof ${cellVar}.v=="number"){const __dshRes=__dshExcelSafeFmt__(${ssfFn},${fmtVar},${cellVar}.v);${outVar}=__dshRes.text;__dshFa=__dshRes.format}${cellVar}.ct===void 0&&(${cellVar}.ct={fa:__dshFa,t:typeof ${cellVar}.v=="number"?"n":typeof ${cellVar}.v=="boolean"?"b":"s"});return ${cellVar}.m=${outVar}===void 0?"":String(${outVar}),${cellVar}}`;
+			return source.slice(0, match.index) + replacement + source.slice(match.index + full.length);
+		}
+		const COMPAT_MARKER = Symbol.for("dsh-remote-hosts.excel-format-compat");
+		/**
+		* Install a disposable `Blob` Proxy shim so the official `dsh-excel` Worker script
+		* receives the safe number-format patch without touching official core files AND
+		* without breaking `nativeFile instanceof Blob` (e.g. `response.formData()`).
+		*/
+		function installExcelFormatCompat(ctx, hostGlobal = globalThis) {
+			const NativeBlob = hostGlobal?.Blob;
+			if (typeof NativeBlob !== "function" || NativeBlob[COMPAT_MARKER]) return;
+			const ExcelCompatBlob = new Proxy(NativeBlob, {
+				get(target, prop, receiver) {
+					if (prop === COMPAT_MARKER) return true;
+					return Reflect.get(target, prop, receiver);
+				},
+				construct(target, argList, newTarget) {
+					const effectiveTarget = newTarget === ExcelCompatBlob ? target : newTarget;
+					const parts = argList[0];
+					const options = argList[1];
+					if (options && typeof options === "object" && /^text\/javascript\b/i.test(String(options.type || "")) && Array.isArray(parts) && parts.length === 1 && typeof parts[0] === "string" && parts[0].length > 5e4 && parts[0].includes("unsupported format |")) return Reflect.construct(target, [[patchExcelWorkerSource(parts[0])], options], effectiveTarget);
+					return Reflect.construct(target, argList, effectiveTarget);
+				}
+			});
+			const install = () => {
+				hostGlobal.Blob = ExcelCompatBlob;
+				return () => {
+					if (hostGlobal.Blob === ExcelCompatBlob) hostGlobal.Blob = NativeBlob;
+				};
+			};
+			if (ctx && typeof ctx.effect === "function") {
+				ctx.effect(install, "remote-hosts: excel number format compatibility");
+				return;
+			}
+			return install();
+		}
+		//#endregion
+		//#region src/stream-stall-recovery.js
+		const DEFAULT_RESYNC_COOLDOWN_MS = 5e3;
+		const DEFAULT_RESYNC_WINDOW_MS = 6e4;
+		const DEFAULT_MAX_RESYNCS_PER_WINDOW = 3;
+		const DEFAULT_RUNNING_SYNC_DELAY_MS = 600;
+		const MAX_TRACKED_SESSIONS = 128;
+		function sanitizeRejection(reason) {
+			if (reason instanceof Error) return {
+				name: typeof reason.name === "string" ? reason.name : "Error",
+				code: typeof reason.code === "string" ? reason.code : void 0,
+				message: typeof reason.message === "string" ? reason.message : String(reason)
+			};
+			if (reason && typeof reason === "object") return {
+				name: typeof reason.name === "string" ? reason.name : "Rejection",
+				code: typeof reason.code === "string" ? reason.code : void 0,
+				message: typeof reason.message === "string" ? reason.message : void 0
+			};
+			return {
+				name: "Rejection",
+				code: void 0,
+				message: typeof reason === "string" ? reason : void 0
+			};
+		}
+		/**
+		* Cold-path stream stall recovery, running-status fallback, and sanitized
+		* unhandledrejection telemetry for dsh-remote-hosts.
+		*
+		* Hot-path invariant: zero polling, zero eventSource/chunk subscriptions, and
+		* zero per-frame allocations. Runs only when browser-host-hub-rc1's bootstrap
+		* reports a confirmed consumer stall or a durable turn/start|turn/end boundary.
+		*/
+		function installStreamStallRecovery(ctx, options = {}) {
+			const hostGlobal = options.hostGlobal ?? globalThis;
+			const bridge = options.bridge ?? hostGlobal?.__DSH_BROWSER_HOST_HUB__;
+			const diagnostics = options.diagnostics ?? hostGlobal?.__DSH_REMOTE_DIAGNOSTICS__;
+			const sessions = options.sessions ?? (typeof ctx?.get === "function" ? ctx.get("sessions") : void 0);
+			const now = typeof options.now === "function" ? options.now : () => Date.now();
+			const setTimer = typeof options.setTimeout === "function" ? options.setTimeout : hostGlobal?.setTimeout?.bind(hostGlobal);
+			const clearTimer = typeof options.clearTimeout === "function" ? options.clearTimeout : hostGlobal?.clearTimeout?.bind(hostGlobal);
+			const resyncCooldownMs = Number.isFinite(options.resyncCooldownMs) && options.resyncCooldownMs >= 0 ? options.resyncCooldownMs : DEFAULT_RESYNC_COOLDOWN_MS;
+			const resyncWindowMs = Number.isFinite(options.resyncWindowMs) && options.resyncWindowMs > 0 ? options.resyncWindowMs : DEFAULT_RESYNC_WINDOW_MS;
+			const maxResyncsPerWindow = Number.isFinite(options.maxResyncsPerWindow) && options.maxResyncsPerWindow >= 1 ? Math.floor(options.maxResyncsPerWindow) : DEFAULT_MAX_RESYNCS_PER_WINDOW;
+			const runningSyncDelayMs = Number.isFinite(options.runningSyncDelayMs) && options.runningSyncDelayMs >= 0 ? options.runningSyncDelayMs : DEFAULT_RUNNING_SYNC_DELAY_MS;
+			const recordClient = (event) => {
+				try {
+					diagnostics?.recordClient?.(event);
+				} catch {}
+			};
+			const install = () => {
+				let active = true;
+				const inFlight = /* @__PURE__ */ new Set();
+				const resyncHistory = /* @__PURE__ */ new Map();
+				const turnTimers = /* @__PURE__ */ new Map();
+				const forcedRunning = /* @__PURE__ */ new Set();
+				const pruneOldest = (map) => {
+					if (map.size > MAX_TRACKED_SESSIONS) {
+						const oldestKey = map.keys().next().value;
+						if (oldestKey !== void 0) map.delete(oldestKey);
+					}
+				};
+				const clearTurnTimer = (sessionId) => {
+					const existing = turnTimers.get(sessionId);
+					if (existing !== void 0) {
+						clearTimer?.(existing);
+						turnTimers.delete(sessionId);
+					}
+				};
+				const applyRunning = (sessionId, session, running, code) => {
+					if (typeof sessions?.handleSessionStatus === "function") sessions.handleSessionStatus(sessionId, running);
+					else if (typeof session?.handleRunning === "function") session.handleRunning(running);
+					else return false;
+					recordClient({
+						phase: "running-sync",
+						code
+					});
+					return true;
+				};
+				const handleStall = (detail) => {
+					if (!active || detail?.endpoint !== "session/follow" || typeof detail?.sessionId !== "string" || !detail.sessionId) return;
+					const sessionId = detail.sessionId;
+					const session = (sessions?.binding?.(sessionId))?.session;
+					if (!session || typeof session.resync !== "function") return;
+					if (inFlight.has(sessionId)) return;
+					const ts = now();
+					const recent = (resyncHistory.get(sessionId) ?? []).filter((t) => ts - t < resyncWindowMs);
+					const last = recent.at(-1);
+					if (last !== void 0 && ts - last < resyncCooldownMs || recent.length >= maxResyncsPerWindow) {
+						resyncHistory.set(sessionId, recent);
+						recordClient({
+							phase: "resync",
+							code: "throttled",
+							queued: detail.queued
+						});
+						return;
+					}
+					recent.push(ts);
+					resyncHistory.set(sessionId, recent);
+					pruneOldest(resyncHistory);
+					inFlight.add(sessionId);
+					recordClient({
+						phase: "resync",
+						code: "stall-resync",
+						queued: detail.queued
+					});
+					Promise.resolve().then(() => session.resync()).catch(() => {
+						recordClient({
+							phase: "resync",
+							code: "resync-failed"
+						});
+					}).finally(() => {
+						inFlight.delete(sessionId);
+					});
+				};
+				const handleTurn = (detail) => {
+					if (!active || typeof detail?.sessionId !== "string" || !detail.sessionId || typeof setTimer !== "function") return;
+					const { sessionId, eventType } = detail;
+					clearTurnTimer(sessionId);
+					if (eventType === "turn/start") {
+						const timer = setTimer(() => {
+							turnTimers.delete(sessionId);
+							if (!active) return;
+							const session = sessions?.binding?.(sessionId)?.session;
+							const snap = session?.getSnapshot?.();
+							if (!snap || snap.removed === true || snap.running === true) return;
+							if (applyRunning(sessionId, session, true, "turn-start-fallback")) forcedRunning.add(sessionId);
+						}, runningSyncDelayMs);
+						turnTimers.set(sessionId, timer);
+						return;
+					}
+					if (eventType === "turn/end" && forcedRunning.has(sessionId)) {
+						const timer = setTimer(() => {
+							turnTimers.delete(sessionId);
+							forcedRunning.delete(sessionId);
+							if (!active) return;
+							const session = sessions?.binding?.(sessionId)?.session;
+							const snap = session?.getSnapshot?.();
+							if (!snap || snap.removed === true || snap.running !== true) return;
+							applyRunning(sessionId, session, false, "turn-end-fallback");
+						}, runningSyncDelayMs);
+						turnTimers.set(sessionId, timer);
+					}
+				};
+				const onStreamHealth = (kind, detail) => {
+					if (kind === "stall") handleStall(detail);
+					else if (kind === "turn") handleTurn(detail);
+				};
+				const offHealth = typeof bridge?.onStreamHealth === "function" ? bridge.onStreamHealth(onStreamHealth) : void 0;
+				const onUnhandledRejection = (event) => {
+					if (!active) return;
+					const info = sanitizeRejection(event?.reason);
+					recordClient({
+						phase: "unhandled-rejection",
+						...info
+					});
+				};
+				const canListenRejection = typeof hostGlobal?.addEventListener === "function" && typeof hostGlobal?.removeEventListener === "function";
+				if (canListenRejection) hostGlobal.addEventListener("unhandledrejection", onUnhandledRejection);
+				return () => {
+					active = false;
+					offHealth?.();
+					if (canListenRejection) hostGlobal.removeEventListener("unhandledrejection", onUnhandledRejection);
+					for (const timer of turnTimers.values()) clearTimer?.(timer);
+					turnTimers.clear();
+					forcedRunning.clear();
+					inFlight.clear();
+					resyncHistory.clear();
+				};
+			};
+			if (ctx && typeof ctx.effect === "function") {
+				ctx.effect(install, "remote-hosts: stream stall recovery and running-state guard");
+				return;
+			}
+			return install();
 		}
 		//#endregion
 		//#region src/third_party/composer-history/recall.ts
@@ -1616,63 +2317,64 @@ window.__ModuleLoader__.load({
 		const RECENCY = Symbol.for("dsh.runtime-interface.workspace-recency");
 		const identity = (value) => value;
 		const adapters = /* @__PURE__ */ new WeakMap();
-		/** 只派生展示items：成员最新数字时间降序，同值及空组保原相对顺序。 */
-		function workspaceRecencySnapshot(snapshot, sessions) {
-			if (!Array.isArray(snapshot?.items) || snapshot.items.length < 2) return snapshot;
-			const ranked = snapshot.items.map((workspace, index) => ({
-				workspace,
-				index,
-				time: (workspace.sessionIds ?? []).reduce((latest, id) => {
-					const value = sessions?.byId?.[id]?.updatedAt;
-					return Number.isFinite(value) ? Math.max(latest, value) : latest;
-				}, -Infinity)
-			})).sort((a, b) => b.time - a.time || a.index - b.index);
-			if (ranked.every((row, index) => row.index === index)) return snapshot;
-			return {
-				...snapshot,
-				items: ranked.map((row) => row.workspace)
+		/** Focus changes replace official session summaries without changing workspace recency. */
+		function createRecencyView() {
+			let source, summaries, times, view;
+			return (snapshot, byId) => {
+				if (snapshot === source && byId === summaries) return view;
+				const items = snapshot.items;
+				let ordered = view?.items;
+				if (items !== source?.items || byId !== summaries) {
+					const latest = items.map((workspace) => workspace.sessionIds.reduce((time, id) => {
+						const updated = byId[id]?.updatedAt;
+						return Number.isFinite(updated) && updated > time ? updated : time;
+					}, -Infinity));
+					if (items !== source?.items || latest.some((time, i) => time !== times[i])) {
+						const order = items.map((_, i) => i).sort((a, b) => latest[b] - latest[a] || a - b);
+						if (order.every((index, i) => index === i)) ordered = items;
+						else if (!ordered || ordered.length !== items.length || order.some((index, i) => items[index] !== ordered[i])) ordered = order.map((index) => items[index]);
+					}
+					times = latest;
+				}
+				if (snapshot !== source || ordered !== view?.items) view = ordered === items ? snapshot : {
+					...snapshot,
+					items: ordered
+				};
+				source = snapshot;
+				summaries = byId;
+				return view;
 			};
 		}
 		/** 保原entry/children/store授权。只恢复仍由本次拥有的component，不覆盖其它后装所有者。 */
-		function installWorkspaceRecency(entry) {
+		function installWorkspaceRecency(entry, sessionList) {
 			const original = entry?.component;
 			if (typeof original !== "function" || original[RECENCY]) return () => {};
 			const previous = adapters.get(entry);
-			if (previous?.original === original) return previous.mount();
+			if (previous?.original === original) return previous.mount(sessionList);
 			const mounted = /* @__PURE__ */ new Set();
 			let active = true;
-			function RecencyProjection(props) {
-				const groupBy = props.useStore((state) => state.groupBy);
-				const orderBy = props.useStore((state) => state.orderBy);
-				const sessions = props.useSessions(identity);
-				const enabled = groupBy === "workspace" && orderBy === "updated";
-				const project = (0, react.useMemo)(() => {
-					const cache = /* @__PURE__ */ new WeakMap();
-					return (snapshot) => {
-						if (!snapshot || typeof snapshot !== "object") return snapshot;
-						if (!cache.has(snapshot)) cache.set(snapshot, workspaceRecencySnapshot(snapshot, sessions));
-						return cache.get(snapshot);
-					};
-				}, [sessions]);
-				const useWorkspaces = (0, react.useMemo)(() => function useRecencyWorkspaces(selector = identity, ...args) {
-					return props.useWorkspaces((snapshot) => selector(project(snapshot)), ...args);
-				}, [props.useWorkspaces, project]);
-				return (0, react.createElement)(original, enabled ? {
-					...props,
-					useWorkspaces
-				} : props);
-			}
 			function WorkspaceRecency(props) {
 				const [enabled, setEnabled] = (0, react.useState)(active);
+				const ranked = props.useStore((state) => state.groupBy === "workspace" && state.orderBy === "updated");
+				const useWorkspaces = (0, react.useMemo)(() => {
+					const project = createRecencyView();
+					return function useRankedWorkspaces(selector = identity, ...args) {
+						return props.useWorkspaces((snapshot) => selector(project(snapshot, sessionList.getSnapshot().byId)), ...args);
+					};
+				}, [props.useWorkspaces]);
 				(0, react.useEffect)(() => {
 					mounted.add(setEnabled);
 					setEnabled(active);
 					return () => mounted.delete(setEnabled);
 				}, []);
-				return (0, react.createElement)(enabled ? RecencyProjection : original, props);
+				return (0, react.createElement)(original, enabled && ranked ? {
+					...props,
+					useWorkspaces
+				} : props);
 			}
 			Object.defineProperty(WorkspaceRecency, RECENCY, { value: true });
-			function mount() {
+			function mount(currentSessions) {
+				sessionList = currentSessions;
 				active = true;
 				entry.component = WorkspaceRecency;
 				for (const update of mounted) update(true);
@@ -1686,7 +2388,7 @@ window.__ModuleLoader__.load({
 				original,
 				mount
 			});
-			return mount();
+			return mount(sessionList);
 		}
 		//#endregion
 		//#region src/workspace-host-labels.js
@@ -1696,7 +2398,11 @@ window.__ModuleLoader__.load({
 			return "\"" + String(value).replace(/[\u0000-\u001f\u007f"\\<>]/g, (char) => "\\" + char.codePointAt(0).toString(16) + " ") + "\"";
 		}
 		function workspaceHostStyles(hosts, selector, unknown, flat = false) {
-			const rules = [selector() + "::after{content:" + quoted(unknown) + ";order:1;flex:0 1 auto;min-inline-size:0;max-inline-size:112px;margin-inline-start:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none;}", selector() + "::before{content:\"\";order:2;width:7px;height:7px;border-radius:50%;flex:none;margin-inline-start:1px;background:var(--dsw-alias-label-tertiary,#777);pointer-events:none;}"];
+			const rules = [
+				"[data-sidebar-list-area] span:has(> [role=\"treeitem\"][data-row-key]){pointer-events:none}[data-sidebar-list-area] span:has(> [role=\"treeitem\"][data-row-key]) > *{pointer-events:auto}",
+				selector() + "::after{content:" + quoted(unknown) + ";order:1;flex:0 1 auto;min-inline-size:0;max-inline-size:112px;margin-inline-start:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none;}",
+				selector() + "::before{content:\"\";order:2;width:7px;height:7px;border-radius:50%;flex:none;margin-inline-start:1px;background:var(--dsw-alias-label-tertiary,#777);pointer-events:none;}"
+			];
 			if (flat) {
 				rules.push(selector() + "::before{margin-inline-end:4px;align-self:center;}");
 				rules.push(selector() + " > span[class$=\"_time\"]{order:3;}");
@@ -1745,7 +2451,7 @@ window.__ModuleLoader__.load({
 			ctx.slots.inject("shell.overlay", () => ctx.slots.inject("sidebar.workspaces.directoryFlow", () => {
 				const entry = ctx.slots.entries("sidebar.workspaces").find((item) => item.children?.["sidebar.workspaces.directoryFlow"]);
 				if (!entry?.store || typeof entry.component !== "function") return () => {};
-				const restore = installWorkspaceRecency(entry);
+				const restore = installWorkspaceRecency(entry, ctx.get("sessions").list);
 				let stop;
 				try {
 					stop = ctx.slots.register({
@@ -1766,200 +2472,6 @@ window.__ModuleLoader__.load({
 					}
 				};
 			}));
-		}
-		//#endregion
-		//#region ../runtime-interface/src/client/workspace-host-labels.js
-		function hostRowSelector(kind, hostId) {
-			if (hostId !== void 0 && (typeof hostId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(hostId))) throw new TypeError("HOST_ID_INVALID");
-			return `[role="treeitem"][data-row-key^="${kind}:rh1.${hostId === void 0 ? "" : btoa(hostId).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "") + "."}"]`;
-		}
-		const workspaceHostSelector = (hostId) => hostRowSelector("workspace", hostId);
-		const sessionHostSelector = (hostId) => hostRowSelector("session", hostId);
-		/** 官方复合工作区身份只在接口叶解释；原生本地ID和未知形状不触发库存读取。 */
-		function hasRemoteIdentity(id) {
-			const parts = typeof id === "string" ? id.split(".") : [];
-			if (parts.length !== 3 || parts[0] !== "rh1" || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false;
-			try {
-				const hostId = atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"));
-				return hostId !== "local" && workspaceHostSelector(hostId).includes("rh1." + parts[1] + ".");
-			} catch {
-				return false;
-			}
-		}
-		function hasRemoteWorkspace(snapshot) {
-			return (Array.isArray(snapshot?.items) ? snapshot.items : []).some((item) => hasRemoteIdentity(item?.workspaceId));
-		}
-		/** 名称和状态共享一份有界显示投影；只读既有认证库存，不触发业务连接。 */
-		function createWorkspaceHostLabels(initialHosts) {
-			const listeners = /* @__PURE__ */ new Set();
-			let statusViews = 0;
-			let pendingStatus = 0;
-			let inventory;
-			const normalize = (hosts) => Object.freeze([...new Map((Array.isArray(hosts) ? hosts : []).flatMap((host) => {
-				const hostId = host?.hostId ?? host?.id;
-				try {
-					workspaceHostSelector(hostId);
-				} catch {
-					return [];
-				}
-				if (typeof hostId !== "string") return [];
-				return [[hostId, Object.freeze({
-					hostId,
-					label: typeof host.label === "string" && host.label.trim() ? host.label : hostId,
-					state: typeof host.state === "string" ? host.state : "unknown"
-				})]];
-			})).values()]);
-			let roster = normalize(initialHosts);
-			const observe = (hosts) => {
-				const next = normalize(hosts);
-				if (next.length === roster.length && next.every((host, i) => host.hostId === roster[i].hostId && host.label === roster[i].label && host.state === roster[i].state)) return;
-				roster = next;
-				for (const listener of [...listeners]) try {
-					listener();
-				} catch {}
-			};
-			return Object.freeze({
-				getSnapshot: () => roster,
-				subscribe(fn) {
-					listeners.add(fn);
-					return () => listeners.delete(fn);
-				},
-				workspaceHostSelector,
-				sessionHostSelector,
-				managementClient(api) {
-					return Object.freeze({
-						...api,
-						mountStatusView() {
-							statusViews++;
-							inventory?.sync();
-							let active = true;
-							return () => {
-								if (active) {
-									active = false;
-									statusViews--;
-									inventory?.sync();
-								}
-							};
-						},
-						async call(...args) {
-							const status = args[0] === "status";
-							if (status) {
-								pendingStatus++;
-								inventory?.sync();
-							}
-							try {
-								const result = await api.call(...args);
-								if (Array.isArray(result.hosts)) observe(result.hosts);
-								return result;
-							} catch (error) {
-								if (args[0] === "status") observe(roster.map((host) => ({
-									...host,
-									state: "unknown"
-								})));
-								throw error;
-							} finally {
-								if (status) {
-									pendingStatus--;
-									inventory?.sync();
-								}
-							}
-						}
-					});
-				},
-				watchInventory(workspaces, environment = {}) {
-					if (inventory) throw new Error("WORKSPACE_HOST_INVENTORY_ALREADY_BOUND");
-					const document = environment.document ?? globalThis.document;
-					const read = environment.fetch ?? globalThis.fetch;
-					const later = environment.setTimeout ?? globalThis.setTimeout;
-					const cancel = environment.clearTimeout ?? globalThis.clearTimeout;
-					let stopped = false, pending, timer, epoch = 0;
-					const sessions = environment.sessions;
-					const remoteSession = () => {
-						const ids = sessions?.getSnapshot()?.ids;
-						return Array.isArray(ids) && ids.some(hasRemoteIdentity);
-					};
-					const eligible = () => !stopped && document?.visibilityState === "visible" && statusViews === 0 && pendingStatus === 0 && (hasRemoteWorkspace(workspaces.getSnapshot()) || remoteSession());
-					const clearTimer = () => {
-						if (timer !== void 0) {
-							cancel(timer);
-							timer = void 0;
-						}
-					};
-					async function refresh() {
-						if (!eligible() || pending) return;
-						const request = {
-							controller: new AbortController(),
-							epoch
-						};
-						pending = request;
-						try {
-							const response = await read("/api/browser-host-hub-rc1/host-inventory", {
-								method: "GET",
-								credentials: "same-origin",
-								headers: { Accept: "application/json" },
-								signal: request.controller.signal
-							});
-							if (!response.ok) throw new Error("HOST_INVENTORY_UNAVAILABLE");
-							const value = await response.json(), seen = /* @__PURE__ */ new Set();
-							if (!Array.isArray(value?.hosts) || value.hosts.some((host) => {
-								if (!host || typeof host.hostId !== "string" || typeof host.label !== "string" || !host.label.trim() || typeof host.state !== "string" || seen.has(host.hostId)) return true;
-								try {
-									workspaceHostSelector(host.hostId);
-								} catch {
-									return true;
-								}
-								seen.add(host.hostId);
-								return false;
-							})) throw new Error("HOST_INVENTORY_INVALID");
-							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) {
-								const ids = new Set(value.hosts.map((host) => host.hostId));
-								observe([...value.hosts, ...roster.filter((host) => !ids.has(host.hostId)).map((host) => ({
-									...host,
-									state: "unknown"
-								}))]);
-							}
-						} catch {
-							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) observe(roster.map((host) => ({
-								...host,
-								state: "unknown"
-							})));
-						} finally {
-							if (pending === request) pending = void 0;
-							if (eligible()) if (request.controller.signal.aborted) refresh();
-							else timer = later(() => {
-								timer = void 0;
-								refresh();
-							}, 4e3);
-						}
-					}
-					function sync() {
-						if (!eligible()) {
-							epoch++;
-							clearTimer();
-							pending?.controller.abort();
-							return;
-						}
-						if (!pending && timer === void 0) refresh();
-					}
-					const owner = { sync };
-					inventory = owner;
-					const stopWorkspaces = workspaces.subscribe(sync);
-					const stopSessions = sessions?.subscribe(sync);
-					document?.addEventListener("visibilitychange", sync);
-					sync();
-					return () => {
-						if (stopped) return;
-						stopped = true;
-						epoch++;
-						clearTimer();
-						pending?.controller.abort();
-						stopWorkspaces();
-						stopSessions?.();
-						document?.removeEventListener("visibilitychange", sync);
-						if (inventory === owner) inventory = void 0;
-					};
-				}
-			});
 		}
 		//#endregion
 		//#region ../runtime-interface/src/client/model-catalog.js
@@ -2242,6 +2754,9 @@ window.__ModuleLoader__.load({
 		//#region src/client.js
 		const inject = [];
 		function apply(ctx) {
+			ctx.inject(["slots"], (scope) => installChatFileImages(scope));
+			installExcelFormatCompat(ctx);
+			ctx.inject(["slots"], (scope) => installChatFileLinks(scope));
 			ctx.inject([
 				"slots",
 				"locale",
@@ -2290,8 +2805,15 @@ window.__ModuleLoader__.load({
 			ctx.inject(inject$1, (scope) => {
 				scope.plugin(client_exports);
 			});
-			ctx.inject(["slots", "locale"], (scope) => {
+			ctx.inject([
+				"slots",
+				"locale",
+				"sessions"
+			], (scope) => {
 				installWorkspaceHostLabels(scope, labels);
+			});
+			ctx.inject(["sessions"], (scope) => {
+				installStreamStallRecovery(scope);
 			});
 		}
 		//#endregion

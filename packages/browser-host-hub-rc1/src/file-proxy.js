@@ -209,24 +209,26 @@ export async function relayWorkspaceFileBytes(perHost, hostId, message, response
   const host = source instanceof Map ? source.get(hostId) : source?.[hostId]
   if (typeof host?.raw !== 'function') throw new Error('Workspace file transport is unavailable')
   signal.throwIfAborted()
-  if (!['workspaceFiles/readBytes', 'officeToPdf/render'].includes(message?.method)) throw new Error('Native binary endpoint is unavailable')
-  const upstream = await host.raw(message.method === 'officeToPdf/render' ? '/api/officeToPdf/render' : '/api/workspaceFiles/readBytes', {
+  const isOfficeRender = message?.method === 'officeToPdf/render' || message?.method === 'officeKit/render'
+  if (message?.method !== 'workspaceFiles/readBytes' && !isOfficeRender) throw new Error('Native binary endpoint is unavailable')
+  const upstream = await host.raw(`/api/${message.method}`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(message), signal,
   })
   if (signal.aborted) { await upstream.body?.cancel(); signal.throwIfAborted() }
-  if (getCache && (message.method === 'officeToPdf/render' || message.payload.args.options?.range === undefined)
+  if (getCache && (isOfficeRender || message.payload.args.options?.range === undefined)
     && upstream.headers.get('content-type')?.startsWith('application/json')) {
     const result = await upstream.clone().json()
     if (result.type === 'server-response' && result.rpcId === message.rpcId
       && result.result?.ok === false && (result.result.error?.code === 'workspace-file/too-large'
-        || (message.method === 'officeToPdf/render' && result.result.error?.code === 'document-render/failed'
+        || (isOfficeRender && result.result.error?.code === 'document-render/failed'
           && ['input-too-large', 'output-too-large'].includes(result.result.error.details?.reason)))) {
       await upstream.body?.cancel()
       const args = message.payload.args, cache = getCache()
       let entry = await cache.prepare(hostId, args.workspaceFileScopeId, args.path, () => createWorkspaceFileReader(host), signal, args.options?.baseFile)
       let extra = {}
-      if (message.method === 'officeToPdf/render') {
-        const generation = await host.call('officeToPdf/generation', { args: {} }, signal)
+      if (isOfficeRender) {
+        const generationEndpoint = message.method === 'officeKit/render' ? 'officeKit/generation' : 'officeToPdf/generation'
+        const generation = await host.call(generationEndpoint, { args: {} }, signal)
         if (!generation.ok) throw new Error(generation.error.message)
         const extension = entry.path.split('.').at(-1).toLowerCase()
         entry = await cache.derive(entry, 'pdf:' + cache.conversionGeneration + ':' + generation.value,

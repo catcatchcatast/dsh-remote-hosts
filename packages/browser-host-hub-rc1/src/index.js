@@ -115,8 +115,6 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'llm/discoverModels',
   'llm/listConfigurableProviders',
   'llm/listProviders',
-// Public change history: docs/PUBLIC-CHANGES.md
-  'antigravityAcp/quota',
   'pluginInventory/list',
   'dynamicCordisRunner/inventory',
   'dynamicCordisRunner/syncInspectManifest',
@@ -194,7 +192,6 @@ const DIRECT_SUBAGENT_ENDPOINTS = new Set([
 ])
 const SUBAGENT_REQUEST_ENDPOINTS = new Set(['subagents/prompt'])
 const SESSION_REQUEST_ID_ENDPOINTS = new Set([
-  'antigravityAcp/quota',
   'session/projections', 'job/list', 'job/follow', 'job/kill',
   ...SESSION_ENDPOINTS,
   'messageFeedback/delete',
@@ -1152,6 +1149,7 @@ export function createBrowserBootstrapScript(options = {}) {
   const browserApiPrefix = normalizePathPrefix(options.browserApiPrefix ?? legacyApiPrefix ?? DEFAULT_API_PREFIX, 'browserApiPrefix')
   const bffApiPrefix = normalizePathPrefix(options.bffApiPrefix ?? options.bffPrefix ?? (legacyApiPrefix ?? DEFAULT_BFF_API_PREFIX), 'bffApiPrefix')
   const streamPath = normalizePathPrefix(options.streamPath ?? BROWSER_STREAM_PATH, 'streamPath')
+  const stallTimeoutMs = Number.isFinite(options.stallTimeoutMs) && options.stallTimeoutMs >= 10 ? Math.floor(options.stallTimeoutMs) : 3000
   const hosts = []
   const hostIds = new Set()
   for (const item of Array.isArray(options.hosts) ? options.hosts : []) {
@@ -1164,6 +1162,7 @@ export function createBrowserBootstrapScript(options = {}) {
   const API_PREFIX=${scriptLiteral(browserApiPrefix)};
   const BFF_PREFIX=${scriptLiteral(bffApiPrefix)};
   const STREAM_PATH=${scriptLiteral(streamPath)};
+  const STALL_TIMEOUT_MS=${stallTimeoutMs};
   const DIRECT_CHANNELS=Object.freeze([
     {prefix:'/codex-subscription/',kind:'subscription'},
     {prefix:'/subscriptions-auth/',kind:'subscription'},
@@ -1181,6 +1180,11 @@ export function createBrowserBootstrapScript(options = {}) {
   const previousState=globalThis[stateKey];
   let selectedHost=previousState && typeof previousState.getSelectedHost==='function' ? previousState.getSelectedHost() : 'local';
   const listeners=new Set();
+  const streamObservers=new Set();
+  const notifyStreamObserver=(kind,detail)=>{
+    if(streamObservers.size===0) return;
+    for(const listener of [...streamObservers]){try{listener(kind,detail);}catch{}}
+  };
   let coldRestoreReader;
   let coldRestoreConsumed;
   let refreshDirectory;
@@ -1226,6 +1230,11 @@ export function createBrowserBootstrapScript(options = {}) {
       if(typeof listener!=='function') throw new TypeError('listener must be a function');
       listeners.add(listener);
       return function(){return listeners.delete(listener);};
+    },
+    onStreamHealth(listener){
+      if(typeof listener!=='function') throw new TypeError('listener must be a function');
+      streamObservers.add(listener);
+      return function(){return streamObservers.delete(listener);};
     },
     getHosts(){return HOSTS.map(item=>({hostId:item.hostId,label:item.label}));}
   };
@@ -1310,22 +1319,46 @@ export function createBrowserBootstrapScript(options = {}) {
   const diagnosticEntries=[];
   const streamFailureCodec=${browserStreamFailureCodecSource()};
   const diagnosticCode=value=>streamFailureCodec.diagnosticCode(value);
+  const DIAGNOSTIC_CLIENT_PHASES=new Set(['resync','running-sync','unhandled-rejection']);
+  const scrubDiagText=value=>{
+    if(typeof value!=='string') return undefined;
+    const cleaned=value.replace(/([?&](?:token|key|secret|auth)=)[^&#\\s]+/gi,'$1[redacted]').replace(/(Bearer\\s+)\\S+/gi,'$1[redacted]').replace(/[\\r\\n\\t]+/g,' ').trim();
+    return cleaned.length>120 ? cleaned.slice(0,120) : cleaned;
+  };
   const diagnosticRecord=event=>{
-    if(!event || (event.type!=='socket' && event.type!=='logical')) return;
+    if(!event || (event.type!=='socket' && event.type!=='logical' && event.type!=='client')) return;
+    const item={type:event.type,phase:event.phase,time:Date.now()};
+    if(event.type==='client'){
+      if(!DIAGNOSTIC_CLIENT_PHASES.has(event.phase)) return;
+      if(typeof event.code==='string' && /^[A-Za-z0-9_./-]{1,64}$/.test(event.code)) item.code=event.code;
+      if(typeof event.name==='string' && /^[A-Za-z0-9_$-]{1,48}$/.test(event.name)) item.name=event.name;
+      const msg=scrubDiagText(event.message);
+      if(msg) item.message=msg;
+      if(Number.isFinite(event.queued)) item.queued=Math.max(0,Math.floor(event.queued));
+      if(Number.isFinite(event.count)) item.count=Math.max(0,Math.floor(event.count));
+      if(Number.isFinite(event.durationMs)) item.durationMs=Math.max(0,Math.floor(event.durationMs));
+      diagnosticEntries.push(Object.freeze(item));
+      if(diagnosticEntries.length>200) diagnosticEntries.splice(0,diagnosticEntries.length-200);
+      return;
+    }
     const endpoint=DIAGNOSTIC_ENDPOINTS.has(event.endpoint) ? event.endpoint : '$events';
-    const phases=event.type==='socket' ? new Set(['open','close','error']) : new Set(['open','end','error','abort']);
+    const phases=event.type==='socket' ? new Set(['open','close','error']) : new Set(['open','end','error','abort','stall']);
     if(!phases.has(event.phase)) return;
-    const item={type:event.type,phase:event.phase,endpoint,time:Date.now()};
+    item.endpoint=endpoint;
     if(event.type==='logical' && typeof event.streamId==='string' && event.streamId.startsWith(pageId+':')) item.streamId=event.streamId;
     if(event.phase==='error') item.code=DIAGNOSTIC_CODES.has(event.code) ? event.code : diagnosticCode(event.error);
     if(Number.isFinite(event.closeCode)) item.closeCode=Math.max(0,Math.floor(event.closeCode));
     if(Number.isFinite(event.count)) item.count=Math.max(0,Math.floor(event.count));
+    if(Number.isFinite(event.queued)) item.queued=Math.max(0,Math.floor(event.queued));
     if(Number.isFinite(event.durationMs)) item.durationMs=Math.max(0,Math.floor(event.durationMs));
     if(event.error) Object.assign(item,streamFailureCodec.metadata(event.error));
     diagnosticEntries.push(Object.freeze(item));
     if(diagnosticEntries.length>200) diagnosticEntries.splice(0,diagnosticEntries.length-200);
   };
-  const diagnostics=Object.freeze({snapshot:()=>Object.freeze(diagnosticEntries.map(item=>Object.freeze({...item})))});
+  const diagnostics=Object.freeze({
+    snapshot:()=>Object.freeze(diagnosticEntries.map(item=>Object.freeze({...item}))),
+    recordClient:event=>{if(event && typeof event==='object') diagnosticRecord({...event,type:'client'});}
+  });
   try{Object.defineProperty(globalThis,'__DSH_REMOTE_DIAGNOSTICS__',{value:diagnostics,configurable:true});}catch{}
   const streamCarrierFailure=(value,reason='transport-disconnected',stage='live')=>streamFailureCodec.fromWire({
     message:value instanceof Error ? value.message : 'browser stream carrier failed',
@@ -1333,11 +1366,47 @@ export function createBrowserBootstrapScript(options = {}) {
   });
   const recoverableStreamCloseCode=code=>code===1001 || code===1006;
   const streamFailure=value=>streamFailureCodec.fromWire(value);
+  const clearStallWatch=record=>{
+    if(record.stallTimer!==undefined){
+      if(typeof globalThis.clearTimeout==='function') globalThis.clearTimeout(record.stallTimer);
+      record.stallTimer=undefined;
+    }
+  };
+  const armStallWatch=record=>{
+    if(record.terminal || record.stallTimer!==undefined || typeof globalThis.setTimeout!=='function') return;
+    const armedPulls=record.pulls;
+    record.stallTimer=globalThis.setTimeout(()=>{
+      record.stallTimer=undefined;
+      if(record.terminal || record.items.length===0) return;
+      if(record.pulls!==armedPulls){armStallWatch(record);return;}
+      const queued=record.items.length;
+      diagnosticRecord({type:'logical',phase:'stall',endpoint:record.endpoint,streamId:record.streamId,count:record.count,queued,durationMs:Date.now()-record.startedAt});
+      if(record.opened && socket && record.epoch===socketEpoch && socket.readyState===globalThis.WebSocket.OPEN){
+        try{socket.send(JSON.stringify({type:'cancel',streamId:record.streamId}));}catch{}
+      }
+      record.items.length=0;
+      finishRecord(record,streamCarrierFailure(new Error('browser stream consumer stalled'),'transport-disconnected','live'));
+      notifyStreamObserver('stall',{endpoint:record.endpoint,sessionId:record.sessionId,streamId:record.streamId,queued});
+    },STALL_TIMEOUT_MS);
+  };
+  const followSessionIdOf=(endpoint,payload)=>{
+    if(endpoint!=='session/follow') return undefined;
+    const req=payload && payload.args && payload.args.request;
+    if(!req || typeof req!=='object') return undefined;
+    const addr=req.address;
+    if(addr && typeof addr==='object'){
+      if(addr.kind==='session' && typeof addr.sessionId==='string' && addr.sessionId) return addr.sessionId;
+      if(addr.kind==='subagent' && typeof addr.childSessionId==='string' && addr.childSessionId) return addr.childSessionId;
+    }
+    return typeof req.sessionId==='string' && req.sessionId ? req.sessionId : undefined;
+  };
   const removeAbort=record=>{if(record.signal && record.onAbort) record.signal.removeEventListener('abort',record.onAbort);};
   const finishRecord=(record,error)=>{
     if(record.terminal) return;
     record.terminal=true;
     record.error=error;
+    clearStallWatch(record);
+    if(record.aborted) record.items.length=0;
     streams.delete(record.streamId);
     removeAbort(record);
     diagnosticRecord({type:'logical',phase:record.aborted?'abort':error?'error':'end',endpoint:record.endpoint,streamId:record.streamId,error,count:record.count,durationMs:Date.now()-record.startedAt});
@@ -1346,11 +1415,19 @@ export function createBrowserBootstrapScript(options = {}) {
   const deliver=(record,frame)=>{
     if(record.terminal) return;
     if(frame.type==='item'){
-      if(record.endpoint==='$events' && frame.value?.type==='directory-refresh'){directoryRevision++;void refreshInvalidatedDirectory();return;}
+      const value=frame.value;
+      if(record.endpoint==='$events' && value?.type==='directory-refresh'){directoryRevision++;void refreshInvalidatedDirectory();return;}
       const waiter=record.waiters.shift();
       record.count++;
-      if(waiter) waiter.resolve({done:false,value:frame.value});
-      else record.items.push(frame.value);
+      if(waiter) waiter.resolve({done:false,value});
+      else{
+        record.items.push(value);
+        if(record.stallTimer===undefined && (record.endpoint==='session/follow' || record.endpoint==='$events')) armStallWatch(record);
+      }
+      if(record.sessionId!==undefined && value && value.type!=='assistant-stream'){
+        const evType=value.event?.type;
+        if(evType==='turn/start' || evType==='turn/end') notifyStreamObserver('turn',{sessionId:record.sessionId,eventType:evType,streamId:record.streamId});
+      }
       return;
     }
     if(frame.type==='end') finishRecord(record);
@@ -1422,7 +1499,7 @@ export function createBrowserBootstrapScript(options = {}) {
   };
   const protocolStream=(endpoint,payload,signal)=>{
     const streamId=pageId+':'+(++streamCounter).toString(36);
-    const record={streamId,endpoint,epoch:undefined,opened:false,terminal:false,aborted:false,error:undefined,items:[],waiters:[],signal,onAbort:undefined,count:0,startedAt:Date.now()};
+    const record={streamId,endpoint,sessionId:followSessionIdOf(endpoint,payload),epoch:undefined,opened:false,terminal:false,aborted:false,error:undefined,items:[],waiters:[],pulls:0,stallTimer:undefined,signal,onAbort:undefined,count:0,startedAt:Date.now()};
     streams.set(streamId,record);
     if(signal){
       if(signal.aborted) cancelRecord(record);
@@ -1439,6 +1516,7 @@ export function createBrowserBootstrapScript(options = {}) {
     return {
       ready:record.ready,
       next(){
+        record.pulls++;
         if(record.items.length) return Promise.resolve({done:false,value:record.items.shift()});
         if(record.terminal) return record.error ? Promise.reject(record.error) : Promise.resolve({done:true,value:undefined});
         return new Promise((resolve,reject)=>record.waiters.push({resolve,reject}));
@@ -2150,7 +2228,7 @@ export class BrowserHostHub {
       throw new HostRpcNotAllowedError(endpoint)
     }
     const callSignal = abortSignalOf(signal)
-    if (endpoint === 'officeToPdf/generation') {
+    if (endpoint === 'officeToPdf/generation' || endpoint === 'officeKit/generation') {
       try {
         callSignal.throwIfAborted()
         workspaceIdentityReferences(endpoint, payload?.args)

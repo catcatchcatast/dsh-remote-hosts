@@ -6,7 +6,11 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 const NS = 'remote-hosts.file-tab-menu'
 
 export function fileTabSession(tab) {
-  const match = /^dsh-resource:\/\/file\/session\/([^/]+)\//.exec(tab.contentId)
+  return fileAddressSession(tab.contentId)
+}
+
+export function fileAddressSession(address) {
+  const match = /^dsh-resource:\/\/file\/session\/([^/]+)\//.exec(address)
   if (!match) return
   try { return decodeURIComponent(match[1]) } catch { return }
 }

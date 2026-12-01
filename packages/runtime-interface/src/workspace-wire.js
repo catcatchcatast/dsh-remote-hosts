@@ -1,6 +1,6 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 /** Workspace protocol and identity conversion; Hub aggregates the stable pins list. */
-import { isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
+import { WEB_022_RC5_RUNTIME_VERSION, isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const invalid = message => { throw Object.assign(new Error(message), { code: 'runtime-interface/invalid-stream' }) }
 const ids = value => {
@@ -9,8 +9,16 @@ const ids = value => {
 }
 export const WORKSPACE_METHODS = Object.freeze(['initializeDefault', 'archiveSession', 'unarchiveSession', 'pinSession', 'unpinSession', 'create', 'delete', 'follow', 'insertBefore', 'insertSessionBefore', 'rename'])
 export const WORKSPACE_FILE_ENDPOINTS = Object.freeze(['workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/changes', 'workspaceFiles/readBytes'])
-export const OFFICE_TO_PDF_ENDPOINTS = Object.freeze(['officeToPdf/render', 'officeToPdf/generation'])
-export const WORKSPACE_BINARY_ENDPOINTS = Object.freeze(['workspaceFiles/readBytes', 'officeToPdf/render'])
+export const OFFICE_RENDER_ENDPOINTS = Object.freeze(['officeToPdf/render', 'officeKit/render'])
+export const OFFICE_GENERATION_ENDPOINTS = Object.freeze(['officeToPdf/generation', 'officeKit/generation'])
+export const OFFICE_TO_PDF_ENDPOINTS = Object.freeze([...OFFICE_RENDER_ENDPOINTS, ...OFFICE_GENERATION_ENDPOINTS])
+export const WORKSPACE_BINARY_ENDPOINTS = Object.freeze(['workspaceFiles/readBytes', ...OFFICE_RENDER_ENDPOINTS])
+export function officeUpstreamEndpoint(endpoint, version) {
+  const useKit = version === WEB_022_RC5_RUNTIME_VERSION
+  if (OFFICE_RENDER_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/render' : 'officeToPdf/render'
+  if (OFFICE_GENERATION_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/generation' : 'officeToPdf/generation'
+  return endpoint
+}
 export function assertWorkspaceCapability(endpoint, version) {
   if ((WORKSPACE_FILE_ENDPOINTS.includes(endpoint) || OFFICE_TO_PDF_ENDPOINTS.includes(endpoint)) && !isModernWebRuntimeVersion(version)) throw Object.assign(new Error('Workspace files are unavailable on this runtime'), { code: 'runtime-interface/capability-unavailable' })
   if (endpoint === 'workspace/initializeDefault' && !isModernWebRuntimeVersion(version)) throw Object.assign(new Error('Default workspace initialization is unavailable'), { code: 'runtime-interface/capability-unavailable' })
@@ -58,14 +66,15 @@ export function browserWorkspaceWire(value, target) {
   return isWebRuntimeVersion(target) ? { ...result, pinnedSessionIds: ids(pins) } : result
 }
 export function workspaceIdentityReferences(endpoint, request) {
-  if (endpoint === 'officeToPdf/generation') {
+  if (OFFICE_GENERATION_ENDPOINTS.includes(endpoint)) {
     if (!record(request) || Object.keys(request).length) invalid('Invalid Office generation request')
     return []
   }
-  if (WORKSPACE_FILE_ENDPOINTS.includes(endpoint) || endpoint === 'officeToPdf/render') {
-    const fields = endpoint === 'officeToPdf/render' ? ['workspaceFileScopeId', 'path', 'priority'] : endpoint === 'workspaceFiles/read' ? ['workspaceFileScopeId', 'path', 'range'] : endpoint === 'workspaceFiles/readBytes' ? ['workspaceFileScopeId', 'path', 'options'] : ['workspaceFileScopeId', 'path']
+  if (WORKSPACE_FILE_ENDPOINTS.includes(endpoint) || OFFICE_RENDER_ENDPOINTS.includes(endpoint)) {
+    const isOfficeRender = OFFICE_RENDER_ENDPOINTS.includes(endpoint)
+    const fields = isOfficeRender ? ['workspaceFileScopeId', 'path', 'priority'] : endpoint === 'workspaceFiles/read' ? ['workspaceFileScopeId', 'path', 'range'] : endpoint === 'workspaceFiles/readBytes' ? ['workspaceFileScopeId', 'path', 'options'] : ['workspaceFileScopeId', 'path']
     if (!record(request) || Object.keys(request).some(key => !fields.includes(key)) || typeof request.workspaceFileScopeId !== 'string' || !request.workspaceFileScopeId || request.workspaceFileScopeId.includes('\0') || typeof request.path !== 'string') invalid('Invalid workspace file scope request')
-    if (endpoint === 'officeToPdf/render' && !['foreground', 'background'].includes(request.priority)) invalid('Invalid Office render priority')
+    if (isOfficeRender && !['foreground', 'background'].includes(request.priority)) invalid('Invalid Office render priority')
     // 官方lookup的wire字段承载SessionId，不是workspaceId或文件路径。
     return [{ value: request.workspaceFileScopeId, path: 'args.workspaceFileScopeId' }]
   }
@@ -112,6 +121,7 @@ export function scopeWorkspaceFrame(frame, hostId, codec) {
 export function workspaceFileBytesRequest(message, hostId, codec, version) {
   assertWorkspaceCapability(message?.method, version)
   if (!record(message) || message.type !== 'client-request' || !WORKSPACE_BINARY_ENDPOINTS.includes(message.method) || typeof message.rpcId !== 'string' || !message.rpcId) invalid('Invalid workspace file binary envelope')
-  return { type: message.type, rpcId: message.rpcId, method: message.method,
+  const method = officeUpstreamEndpoint(message.method, version)
+  return { type: message.type, rpcId: message.rpcId, method,
     payload: { args: mapWorkspaceRequest(message.method, message.payload?.args, hostId, codec) } }
 }

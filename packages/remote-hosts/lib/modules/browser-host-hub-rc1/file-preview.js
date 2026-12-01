@@ -9,6 +9,8 @@ import { htmlResources } from './html-resources.js'
 export const FILE_PREVIEW_PATH = '/api/remote-hosts/file-preview'
 const types = { mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', m4a: 'audio/mp4',
   flac: 'audio/flac', aac: 'audio/aac', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', ogv: 'video/ogg', pdf: 'application/pdf' }
+const imageTypes = new Map(Object.entries({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon', svg: 'image/svg+xml' }))
 const end = (response, status, data = '') => {
   response.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
   response.end(data)
@@ -81,7 +83,17 @@ export function createFilePreviewHandler(connection, perHost, decodeId, getCache
         return
       }
       if (!['GET', 'HEAD'].includes(request.method)) { request.resume(); end(response, 405); return }
-      const id = url.pathname.slice(FILE_PREVIEW_PATH.length + 1)
+      let id = url.pathname.slice(FILE_PREVIEW_PATH.length + 1), imageType
+      if (url.pathname === FILE_PREVIEW_PATH) {
+        const sessionId = url.searchParams.get('sessionId'), path = url.searchParams.get('path')
+        if (!sessionId || !path) { end(response, 400); return }
+        imageType = imageTypes.get(path.split('.').at(-1).toLowerCase())
+        if (!imageType) { end(response, 415); return }
+        const ref = decodeId(sessionId), host = perHost.get(ref.hostId)
+        if (!host?.raw) { end(response, 503); return }
+        const entry = await cache.prepare(ref.hostId, ref.rawId, path, () => createWorkspaceFileReader(host), controller.signal)
+        id = entry.id
+      }
       lease = await cache.get(id)
       if (!lease) { end(response, 404); return }
       const bytes = lease.output?.bytes ?? lease.bytes
@@ -90,7 +102,8 @@ export function createFilePreviewHandler(connection, perHost, decodeId, getCache
         response.writeHead(416, { 'content-range': `bytes */${bytes}` }); response.end(); return
       }
       const headers = { 'cache-control': 'no-store', 'accept-ranges': 'bytes', 'x-content-type-options': 'nosniff',
-        'content-type': lease.output?.type ?? types[lease.path.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream',
+        ...(imageType ? { 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'" } : {}),
+        'content-type': imageType ?? lease.output?.type ?? types[lease.path.split('.').at(-1).toLowerCase()] ?? 'application/octet-stream',
         'content-length': String(range ? range.end - range.start + 1 : bytes) }
       if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${bytes}`
       response.writeHead(range ? 206 : 200, headers)

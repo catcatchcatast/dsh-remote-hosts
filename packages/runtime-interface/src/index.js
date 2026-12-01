@@ -19,7 +19,7 @@ import { installThinkingTranslationHost } from './translation-host.js'
 export { ThinkingTranslationConfig } from './translation-host.js'
 import z from '@deepseek-ai/schemastery'
 import { WORKSPACE_METHODS, WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, canonicalWorkspaceWire, browserWorkspaceWire, assertWorkspaceCapability } from './workspace-wire.js'
-export { WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from './workspace-wire.js'
+export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, officeUpstreamEndpoint, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from './workspace-wire.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 export { createWorkspaceFileReader, cachedWorkspaceResponse } from './workspace-file-reader.js'
 export { convertPreviewVideo, convertPreviewOffice } from './preview-conversion.js'
@@ -712,7 +712,7 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
   assertBoundedString(hostId, 'hostId', 256)
   if (!isRecord(carrier) || typeof carrier.call !== 'function' || typeof carrier.open !== 'function') throw new TypeError('carrier must expose call/open')
   const version = normalizeRuntimeVersion(upstreamVersion)
-  const assertCapability = endpoint => assertWorkspaceCapability(endpoint, !versionConfirmed && (endpoint.startsWith('workspaceFiles/') || endpoint.startsWith('officeToPdf/') || endpoint === 'workspace/initializeDefault') ? undefined : version)
+  const assertCapability = endpoint => assertWorkspaceCapability(endpoint, !versionConfirmed && (endpoint.startsWith('workspaceFiles/') || endpoint.startsWith('officeToPdf/') || endpoint.startsWith('officeKit/') || endpoint === 'workspace/initializeDefault') ? undefined : version)
   if (identity !== undefined && !isRecord(identity)) throw new TypeError('identity must be an object')
   const toCanonicalRequest = identity?.toCanonicalRequest ?? ((_endpoint, payload) => payload)
   const toUpstreamRequest = identity?.toUpstreamRequest ?? ((_endpoint, payload) => canonicalToUpstreamWire(payload, version))
@@ -732,7 +732,7 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
     interactions: createInteractionPeerClient(carrier),
     ...(typeof carrier.raw === 'function' ? { raw(path, init) {
       // 校验绑定到实际entry，重连不能把旧版的能力许可带到另一代raw传输。
-      if (path === '/api/workspaceFiles/readBytes' || path === '/api/officeToPdf/render') assertCapability(path.slice('/api/'.length))
+      if (path === '/api/workspaceFiles/readBytes' || path === '/api/officeToPdf/render' || path === '/api/officeKit/render') assertCapability(path.slice('/api/'.length))
       return carrier.raw(path, init)
     } } : {}),
     async call(endpoint, canonicalRequest, signal) {
