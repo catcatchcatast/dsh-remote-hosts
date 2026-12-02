@@ -6,7 +6,7 @@ import { decodeBrowserStreamFrame, encodeBrowserStreamFailure } from 'dsh-runtim
 export const BROWSER_STREAM_PATH = '/api/browser-host-hub-rc1/streams'
 
 const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
-const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'job/list', 'job/follow', '$events'])
+const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'job/list', 'job/follow', '$events', 'host/inventory'])
 
 const byteLength = value => Buffer.byteLength(value, 'utf8')
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)

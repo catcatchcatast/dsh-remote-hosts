@@ -3,9 +3,56 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { normalizeRuntimeVersion, createInteractionPeerClient, classifyStreamFailure, markStreamFailure } from 'dsh-runtime-interface'
 import { lazyCarrier } from './lazy-carrier.js'
+
+const BOOTSTRAP_END_SENTINEL = '__DSH_BOOTSTRAP_END__'
+
+function portCachePath() {
+  return join(homedir(), '.dsh-mobile', 'host-port-cache.json')
+}
+
+function readCachedDesktopPort(hostId) {
+  if (!hostId || hostId === 'local') return undefined
+  try {
+    const file = portCachePath()
+    if (!existsSync(file)) return undefined
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    const port = parsed?.[hostId]?.port
+    return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : undefined
+  } catch { return undefined }
+}
+
+function writeCachedDesktopPort(hostId, port, pid) {
+  if (!hostId || hostId === 'local' || !Number.isInteger(port) || port < 1024 || port > 65535) return
+  try {
+    const dir = join(homedir(), '.dsh-mobile')
+    mkdirSync(dir, { recursive: true })
+    const file = portCachePath()
+    let data = {}
+    try { if (existsSync(file)) data = JSON.parse(readFileSync(file, 'utf8')) || {} } catch { data = {} }
+    if (data[hostId]?.port === port && data[hostId]?.pid === pid) return
+    data[hostId] = { port, ...(Number.isSafeInteger(pid) ? { pid } : {}), updatedAt: Date.now() }
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+    renameSync(tmp, file)
+  } catch { /* port cache is purely an acceleration hint */ }
+}
+
+function combinedTunnelBootstrapCommand(target, port) {
+  if (target.runtime === 'desktop') {
+    return `type "%USERPROFILE%\\.dsh-mobile\\bootstrap-desktop.json" && echo. && echo ${BOOTSTRAP_END_SENTINEL} && more`
+  }
+  return `cat ~/.dsh-mobile/bootstrap-${port}.json && printf '\\n${BOOTSTRAP_END_SENTINEL}\\n' && cat`
+}
+
+function fastDesktopBootstrapCommand() {
+  return `type "%USERPROFILE%\\.dsh-mobile\\bootstrap-desktop.json"`
+}
 
 export const name = 'rc1-host-carriers'
 export const inject = ['webServer', 'runtimeInterface']
@@ -48,6 +95,9 @@ function exposeCarrier({ hostId, carrier, label, version, raw, runtimeInterface 
     ...wrapped,
     label,
     getState: carrier.getState?.bind(carrier),
+    onStateChange: carrier.onStateChange?.bind(carrier),
+    waitReady: carrier.waitReady?.bind(carrier),
+    wake: carrier.wake?.bind(carrier),
     connect: carrier.connect?.bind(carrier),
     close: carrier.close?.bind(carrier),
     // file-proxy.js is the only existing raw transport consumer. Keep this
@@ -130,6 +180,36 @@ function forwardReady(child, signal) {
   })
 }
 
+function waitCombinedBootstrap(child, signal, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let out = '', bytes = 0, settled = false
+    const finish = error => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.stdout.removeListener('data', onData)
+      child.removeListener('error', onClose)
+      child.removeListener('close', onClose)
+      signal.removeEventListener('abort', onAbort)
+      error ? reject(error) : resolve(out.slice(0, out.indexOf(BOOTSTRAP_END_SENTINEL)).trim())
+    }
+    const onData = chunk => {
+      bytes += chunk.length
+      if (bytes > 8192) { finish(new Error('SSH_HELPER_UNAVAILABLE')); return }
+      out += chunk.toString('utf8')
+      if (out.includes(BOOTSTRAP_END_SENTINEL)) finish()
+    }
+    const onClose = () => finish(new Error('SSH_HELPER_UNAVAILABLE'))
+    const onAbort = () => finish(signal.reason)
+    const timer = setTimeout(() => finish(new Error('SSH_HELPER_UNAVAILABLE')), timeoutMs)
+    child.stdout.on('data', onData)
+    child.once('error', onClose)
+    child.once('close', onClose)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+  })
+}
+
 export async function connectSshCarrier(target, lifetime, createCarrier, WebSocket, { diagnostics } = {}) {
   validateTarget(target)
   lifetime.throwIfAborted()
@@ -139,60 +219,148 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
   }
   const controller = new AbortController()
   const signal = AbortSignal.any([lifetime, controller.signal])
-  let desktopMaterial
-  if (target.runtime === 'desktop') {
-    try {
-      desktopMaterial = await capture(target, bootstrapCommand('desktop'), signal)
-      const record = JSON.parse(desktopMaterial)
-      validateBootstrapRecord(record, record.port)
-      target = { ...target, remotePort: record.port }
-    } catch {
-      signal.throwIfAborted()
-      throw new Error('HOST_CONNECTION_FAILED_BOOTSTRAP_READ')
-    }
-  }
-  signal.throwIfAborted()
+  const candidatePort = target.runtime === 'desktop'
+    ? (readCachedDesktopPort(target.id) ?? target.remotePort)
+    : target.remotePort
   const localPort = await forwardPort()
   signal.throwIfAborted()
-  const child = spawn('ssh', [...sshArgs(target), '-v', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${target.remotePort}`, '-C', target.alias], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
-  child.stderr.resume()
-  let ended = false, killIntent = false
-  const closed = new Promise(resolve => {
-    const end = (exitCode, exitSignal) => {
-      ended = true
-      trace('ssh-exit', { sshPid: child.pid, exitCode, exitSignal, killIntent, closeSource: 'child-exit' })
-      controller.abort(); resolve()
-    }
-    child.once('error', error => {
-      trace('ssh-error', { sshPid: child.pid, errorCode: error?.code, killIntent, closeSource: 'child-error' })
+
+  const wireTunnelLifecycle = child => {
+    let ended = false, killIntent = false
+    const closed = new Promise(resolve => {
+      const end = (exitCode, exitSignal) => {
+        ended = true
+        trace('ssh-exit', { sshPid: child.pid, exitCode, exitSignal, killIntent, closeSource: 'child-exit' })
+        controller.abort(); resolve()
+      }
+      child.once('error', error => {
+        trace('ssh-error', { sshPid: child.pid, errorCode: error?.code, killIntent, closeSource: 'child-error' })
+      })
+      child.once('close', end)
     })
-    child.once('close', end)
-  })
-  const close = (closeSource = 'caller-close') => {
-    if (ended || killIntent) return
-    killIntent = true
-    trace('ssh-close', { sshPid: child.pid, killIntent, closeSource })
-    controller.abort(); child.kill()
+    const close = (closeSource = 'caller-close') => {
+      if (ended || killIntent) return
+      killIntent = true
+      trace('ssh-close', { sshPid: child.pid, killIntent, closeSource })
+      controller.abort()
+      try { child.stdin?.end() } catch { /* ignore */ }
+      child.kill()
+    }
+    return { closed, close }
   }
+
+  let activeChild
+  let activeLifecycle
+  let record
+  let stage = 'FORWARD'
+
+  // Fast Path (Primitive B): ONE single SSH process combines -L port forward + lightweight bootstrap file read (no remote node.exe cold boot!).
+  const combinedCmd = combinedTunnelBootstrapCommand(target, candidatePort)
+  const fastChild = spawn(
+    'ssh',
+    [...sshArgs(target), '-v', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${candidatePort}`, '-C', target.alias, combinedCmd],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  fastChild.stderr.resume()
+  let fastOk = false
+  try {
+    const [, rawMaterial] = await Promise.all([
+      forwardReady(fastChild, signal),
+      waitCombinedBootstrap(fastChild, signal),
+    ])
+    signal.throwIfAborted()
+    const parsed = JSON.parse(rawMaterial)
+    const expectedPort = target.runtime === 'desktop' ? parsed.port : candidatePort
+    validateBootstrapRecord(parsed, expectedPort)
+    record = parsed
+    if (target.runtime === 'desktop') {
+      writeCachedDesktopPort(target.id, record.port, record.pid)
+    }
+    if (record.port === candidatePort) {
+      // Exact port hit (95% path): keep this SINGLE SSH child alive as the tunnel!
+      fastChild.stdout.resume()
+      activeChild = fastChild
+      activeLifecycle = wireTunnelLifecycle(fastChild)
+      target = { ...target, remotePort: record.port }
+      fastOk = true
+    } else {
+      // Desktop host restarted on a new port: we ALREADY have the fresh bootstrap record, just open -N -L on the new port!
+      try { fastChild.stdin?.end() } catch { /* ignore */ }
+      fastChild.kill()
+      target = { ...target, remotePort: record.port }
+      const tunnelChild = spawn(
+        'ssh',
+        [...sshArgs(target), '-v', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${record.port}`, '-C', target.alias],
+        { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
+      )
+      tunnelChild.stderr.resume()
+      activeChild = tunnelChild
+      activeLifecycle = wireTunnelLifecycle(tunnelChild)
+      await forwardReady(tunnelChild, signal)
+      signal.throwIfAborted()
+      fastOk = true
+    }
+  } catch {
+    try { fastChild.stdin?.end() } catch { /* ignore */ }
+    try { fastChild.kill() } catch { /* ignore */ }
+    if (lifetime.aborted || signal.aborted) {
+      if (lifetime.aborted) lifetime.throwIfAborted()
+    }
+  }
+
+  // Fallback path (exotic shell / missing systemd bootstrap): preserve original 2-step SSH + node readBootstrap behavior
+  if (!fastOk) {
+    let desktopMaterial
+    if (target.runtime === 'desktop') {
+      try {
+        desktopMaterial = await capture(target, bootstrapCommand('desktop'), signal)
+        const parsed = JSON.parse(desktopMaterial)
+        validateBootstrapRecord(parsed, parsed.port)
+        writeCachedDesktopPort(target.id, parsed.port, parsed.pid)
+        target = { ...target, remotePort: parsed.port }
+      } catch {
+        signal.throwIfAborted()
+        throw new Error('HOST_CONNECTION_FAILED_BOOTSTRAP_READ')
+      }
+    }
+    signal.throwIfAborted()
+    const child = spawn('ssh', [...sshArgs(target), '-v', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${target.remotePort}`, '-C', target.alias], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+    child.stderr.resume()
+    activeChild = child
+    activeLifecycle = wireTunnelLifecycle(child)
+    try {
+      stage = 'FORWARD'
+      await forwardReady(child, signal)
+      signal.throwIfAborted()
+      stage = 'BOOTSTRAP_READ'
+      let material
+      try { material = desktopMaterial ?? await capture(target, bootstrapCommand(target.remotePort), signal) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (target.launch !== 'systemd-user') throw error
+        await capture(target, 'systemctl --user start dsh-web.service', signal)
+        material = await capture(target, bootstrapCommand(target.remotePort), signal)
+      }
+      stage = 'BOOTSTRAP_VALIDATE'
+      record = JSON.parse(material)
+      validateBootstrapRecord(record, target.remotePort)
+    } catch (error) {
+      const failure = classifyStreamFailure(controller.signal.aborted && !lifetime.aborted
+        ? { reason: 'transport-disconnected' } : error?.name === 'TimeoutError' ? { code: 'ETIMEDOUT' } : error)
+      activeLifecycle.close('connect-failed')
+      if (lifetime.aborted) lifetime.throwIfAborted()
+      const wrapped = new Error(`HOST_CONNECTION_FAILED_${stage}`)
+      throw failure.reason === 'unknown' ? wrapped : markStreamFailure(wrapped, failure)
+    }
+  }
+
+  const { closed, close } = activeLifecycle
   const abort = () => close('host-lifetime')
   lifetime.addEventListener('abort', abort, { once: true })
   closed.then(() => lifetime.removeEventListener('abort', abort))
-  let stage = 'FORWARD'
+
   try {
-    await forwardReady(child, signal)
-    signal.throwIfAborted()
-    stage = 'BOOTSTRAP_READ'
-    let material
-    try { material = desktopMaterial ?? await capture(target, bootstrapCommand(target.remotePort), signal) }
-    catch (error) {
-      signal.throwIfAborted()
-      if (target.launch !== 'systemd-user') throw error
-      // systemd is the sole owner. Missing/failed services cannot fall back to detached SSH children.
-      await capture(target, 'systemctl --user start dsh-web.service', signal)
-      material = await capture(target, bootstrapCommand(target.remotePort), signal)
-    }
     stage = 'BOOTSTRAP_VALIDATE'
-    const record = JSON.parse(material)
     const source = validateBootstrapRecord(record, target.remotePort)
     const origin = `http://127.0.0.1:${localPort}`
     const entry = new URL('/', origin); entry.search = source.search
@@ -200,8 +368,12 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
     const carrier = await createCarrier(origin, entry.href, WebSocket, signal, { diagnostics, hostId: target.id, entryId })
     signal.throwIfAborted()
     const endpointChanged = target.runtime === 'desktop' ? async requestSignal => {
-      const latest = JSON.parse(await capture(target, bootstrapCommand('desktop'), requestSignal))
+      let raw
+      try { raw = await capture(target, fastDesktopBootstrapCommand(), requestSignal) }
+      catch { raw = await capture(target, bootstrapCommand('desktop'), requestSignal) }
+      const latest = JSON.parse(raw)
       validateBootstrapRecord(latest, latest.port)
+      writeCachedDesktopPort(target.id, latest.port, latest.pid)
       // 同一进程热加载会更新别名实例号，不据此关闭仍然健康的读者。
       return latest.port !== record.port || (Number.isSafeInteger(latest.pid) && latest.pid > 0 && Number.isSafeInteger(record.pid) && record.pid > 0 && latest.pid !== record.pid)
     } : undefined

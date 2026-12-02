@@ -337,10 +337,13 @@ window.__ModuleLoader__.load({
 				watchInventory(workspaces, environment = {}) {
 					if (inventory) throw new Error("WORKSPACE_HOST_INVENTORY_ALREADY_BOUND");
 					const document = environment.document ?? globalThis.document;
+					const customFetch = environment.fetch !== void 0;
 					const read = environment.fetch ?? globalThis.fetch;
 					const later = environment.setTimeout ?? globalThis.setTimeout;
 					const cancel = environment.clearTimeout ?? globalThis.clearTimeout;
-					let stopped = false, pending, timer, epoch = 0;
+					const pushSubscribe = !customFetch && typeof globalThis.__DSH_BROWSER_HOST_HUB__?.subscribeHostInventory === "function" ? globalThis.__DSH_BROWSER_HOST_HUB__.subscribeHostInventory : void 0;
+					const fallbackIntervalMs = customFetch ? 4e3 : 3e4;
+					let stopped = false, pending, timer, epoch = 0, unsubPush;
 					const sessions = environment.sessions;
 					const workspaceHasRemote = hasRemoteMember((item) => item?.workspaceId);
 					const sessionHasRemote = hasRemoteMember((id) => id);
@@ -351,8 +354,27 @@ window.__ModuleLoader__.load({
 							timer = void 0;
 						}
 					};
+					const applyHostList = (hosts) => {
+						const seen = /* @__PURE__ */ new Set();
+						if (!Array.isArray(hosts) || hosts.some((host) => {
+							if (!host || typeof host.hostId !== "string" || typeof host.label !== "string" || !host.label.trim() || typeof host.state !== "string" || seen.has(host.hostId)) return true;
+							try {
+								workspaceHostSelector(host.hostId);
+							} catch {
+								return true;
+							}
+							seen.add(host.hostId);
+							return false;
+						})) return false;
+						const ids = new Set(hosts.map((host) => host.hostId));
+						observe([...hosts, ...roster.filter((host) => !ids.has(host.hostId)).map((host) => ({
+							...host,
+							state: "unknown"
+						}))]);
+						return true;
+					};
 					async function refresh() {
-						if (!eligible() || pending) return;
+						if (!eligible() || pending || unsubPush) return;
 						const request = {
 							controller: new AbortController(),
 							epoch
@@ -366,23 +388,9 @@ window.__ModuleLoader__.load({
 								signal: request.controller.signal
 							});
 							if (!response.ok) throw new Error("HOST_INVENTORY_UNAVAILABLE");
-							const value = await response.json(), seen = /* @__PURE__ */ new Set();
-							if (!Array.isArray(value?.hosts) || value.hosts.some((host) => {
-								if (!host || typeof host.hostId !== "string" || typeof host.label !== "string" || !host.label.trim() || typeof host.state !== "string" || seen.has(host.hostId)) return true;
-								try {
-									workspaceHostSelector(host.hostId);
-								} catch {
-									return true;
-								}
-								seen.add(host.hostId);
-								return false;
-							})) throw new Error("HOST_INVENTORY_INVALID");
+							const value = await response.json();
 							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) {
-								const ids = new Set(value.hosts.map((host) => host.hostId));
-								observe([...value.hosts, ...roster.filter((host) => !ids.has(host.hostId)).map((host) => ({
-									...host,
-									state: "unknown"
-								}))]);
+								if (!applyHostList(value?.hosts)) throw new Error("HOST_INVENTORY_INVALID");
 							}
 						} catch {
 							if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) observe(roster.map((host) => ({
@@ -391,11 +399,11 @@ window.__ModuleLoader__.load({
 							})));
 						} finally {
 							if (pending === request) pending = void 0;
-							if (eligible()) if (request.controller.signal.aborted) refresh();
+							if (eligible() && !unsubPush) if (request.controller.signal.aborted) refresh();
 							else timer = later(() => {
 								timer = void 0;
 								refresh();
-							}, 4e3);
+							}, fallbackIntervalMs);
 						}
 					}
 					function sync() {
@@ -403,6 +411,21 @@ window.__ModuleLoader__.load({
 							epoch++;
 							clearTimer();
 							pending?.controller.abort();
+							if (unsubPush) {
+								try {
+									unsubPush();
+								} catch {}
+								unsubPush = void 0;
+							}
+							return;
+						}
+						if (pushSubscribe) {
+							if (!unsubPush) {
+								clearTimer();
+								unsubPush = pushSubscribe((hosts) => {
+									if (!stopped && eligible()) applyHostList(hosts);
+								});
+							}
 							return;
 						}
 						if (!pending && timer === void 0) refresh();
@@ -419,6 +442,12 @@ window.__ModuleLoader__.load({
 						epoch++;
 						clearTimer();
 						pending?.controller.abort();
+						if (unsubPush) {
+							try {
+								unsubPush();
+							} catch {}
+							unsubPush = void 0;
+						}
 						stopWorkspaces();
 						stopSessions?.();
 						document?.removeEventListener("visibilitychange", sync);
@@ -1877,11 +1906,32 @@ window.__ModuleLoader__.load({
 				const releaseInventory = hostsApi.mountStatusView?.();
 				requests.current.live = true;
 				refresh();
+				let unsubPush;
+				let debounce;
+				const pushSubscribe = typeof globalThis.__DSH_BROWSER_HOST_HUB__?.subscribeHostInventory === "function" ? globalThis.__DSH_BROWSER_HOST_HUB__.subscribeHostInventory : void 0;
+				if (pushSubscribe) {
+					let firstPush = true;
+					unsubPush = pushSubscribe(() => {
+						if (firstPush) {
+							firstPush = false;
+							return;
+						}
+						if (debounce) clearTimeout(debounce);
+						debounce = setTimeout(() => {
+							debounce = void 0;
+							refresh();
+						}, 150);
+					});
+				}
 				const timer = setInterval(() => {
 					refresh();
-				}, 4e3);
+				}, pushSubscribe ? 3e4 : 4e3);
 				return () => {
 					clearInterval(timer);
+					if (debounce) clearTimeout(debounce);
+					if (unsubPush) try {
+						unsubPush();
+					} catch {}
 					requests.current.live = false;
 					requests.current.generation++;
 					releaseInventory?.();

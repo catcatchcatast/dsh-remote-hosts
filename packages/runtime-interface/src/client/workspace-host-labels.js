@@ -73,46 +73,70 @@ export function createWorkspaceHostLabels(initialHosts) {
     watchInventory(workspaces, environment = {}) {
       if (inventory) throw new Error('WORKSPACE_HOST_INVENTORY_ALREADY_BOUND')
       const document = environment.document ?? globalThis.document
+      const customFetch = environment.fetch !== undefined
       const read = environment.fetch ?? globalThis.fetch
       const later = environment.setTimeout ?? globalThis.setTimeout
       const cancel = environment.clearTimeout ?? globalThis.clearTimeout
-      let stopped = false, pending, timer, epoch = 0
+      const pushSubscribe = !customFetch && typeof globalThis.__DSH_BROWSER_HOST_HUB__?.subscribeHostInventory === 'function'
+        ? globalThis.__DSH_BROWSER_HOST_HUB__.subscribeHostInventory
+        : undefined
+      const fallbackIntervalMs = customFetch ? 4000 : 30000
+      let stopped = false, pending, timer, epoch = 0, unsubPush
       const sessions = environment.sessions
       const workspaceHasRemote = hasRemoteMember(item => item?.workspaceId)
       const sessionHasRemote = hasRemoteMember(id => id)
       const eligible = () => !stopped && document?.visibilityState === 'visible' && statusViews === 0 && pendingStatus === 0 &&
         (workspaceHasRemote(workspaces.getSnapshot()?.items) || sessionHasRemote(sessions?.getSnapshot()?.ids))
       const clearTimer = () => { if (timer !== undefined) { cancel(timer); timer = undefined } }
+      const applyHostList = hosts => {
+        const seen = new Set()
+        if (!Array.isArray(hosts) || hosts.some(host => {
+          if (!host || typeof host.hostId !== 'string' || typeof host.label !== 'string' || !host.label.trim() || typeof host.state !== 'string' || seen.has(host.hostId)) return true
+          try { workspaceHostSelector(host.hostId) } catch { return true }
+          seen.add(host.hostId); return false
+        })) return false
+        const ids = new Set(hosts.map(host => host.hostId))
+        observe([...hosts, ...roster.filter(host => !ids.has(host.hostId)).map(host => ({ ...host, state: 'unknown' }))])
+        return true
+      }
       async function refresh() {
-        if (!eligible() || pending) return
+        if (!eligible() || pending || unsubPush) return
         const request = { controller: new AbortController(), epoch }
         pending = request
         try {
           const response = await read('/api/browser-host-hub-rc1/host-inventory', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: request.controller.signal })
           if (!response.ok) throw new Error('HOST_INVENTORY_UNAVAILABLE')
-          const value = await response.json(), seen = new Set()
-          if (!Array.isArray(value?.hosts) || value.hosts.some(host => {
-            if (!host || typeof host.hostId !== 'string' || typeof host.label !== 'string' || !host.label.trim() || typeof host.state !== 'string' || seen.has(host.hostId)) return true
-            try { workspaceHostSelector(host.hostId) } catch { return true }
-            seen.add(host.hostId); return false
-          })) throw new Error('HOST_INVENTORY_INVALID')
+          const value = await response.json()
           if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) {
-            // 断开的carrier会从perHost库存消失；保留已知显示名称，但不能保留旧在线状态。
-            const ids = new Set(value.hosts.map(host => host.hostId))
-            observe([...value.hosts, ...roster.filter(host => !ids.has(host.hostId)).map(host => ({ ...host, state: 'unknown' }))])
+            if (!applyHostList(value?.hosts)) throw new Error('HOST_INVENTORY_INVALID')
           }
         } catch {
           if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) observe(roster.map(host => ({ ...host, state: 'unknown' })))
         } finally {
           if (pending === request) pending = undefined
-          if (eligible()) {
+          if (eligible() && !unsubPush) {
             if (request.controller.signal.aborted) void refresh()
-            else timer = later(() => { timer = undefined; void refresh() }, 4000)
+            else timer = later(() => { timer = undefined; void refresh() }, fallbackIntervalMs)
           }
         }
       }
       function sync() {
-        if (!eligible()) { epoch++; clearTimer(); pending?.controller.abort(); return }
+        if (!eligible()) {
+          epoch++
+          clearTimer()
+          pending?.controller.abort()
+          if (unsubPush) { try { unsubPush() } catch {} unsubPush = undefined }
+          return
+        }
+        if (pushSubscribe) {
+          if (!unsubPush) {
+            clearTimer()
+            unsubPush = pushSubscribe(hosts => {
+              if (!stopped && eligible()) applyHostList(hosts)
+            })
+          }
+          return
+        }
         if (!pending && timer === undefined) void refresh()
       }
       const owner = { sync }
@@ -124,6 +148,7 @@ export function createWorkspaceHostLabels(initialHosts) {
       return () => {
         if (stopped) return
         stopped = true; epoch++; clearTimer(); pending?.controller.abort()
+        if (unsubPush) { try { unsubPush() } catch {} unsubPush = undefined }
         stopWorkspaces(); stopSessions?.(); document?.removeEventListener('visibilitychange', sync)
         if (inventory === owner) inventory = undefined
       }

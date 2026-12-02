@@ -24,7 +24,8 @@ try {
   $relation = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $backend.Id)
   if ($relation.ParentProcessId -ne $desktop.Id -or $desktop.Path -ne $backend.Path -or
       $desktop.ProcessName -ne 'DeepSeek Harness' -or $desktop.SessionId -ne (Get-Process -Id $PID).SessionId) { throw 'identity' }
-  Add-Type -TypeDefinition @'
+  $rmDll = Join-Path $env:USERPROFILE '.dsh-mobile\desktop-rm-v1.dll'
+  $rmSrc = @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -39,6 +40,18 @@ public static class DesktopRM {
   }
 }
 '@
+  if (Test-Path -LiteralPath $rmDll) {
+    try { Add-Type -Path $rmDll } catch { Add-Type -TypeDefinition $rmSrc }
+  } else {
+    try {
+      $tmpDll = $rmDll + '.' + $PID + '.tmp.dll'
+      Add-Type -TypeDefinition $rmSrc -OutputAssembly $tmpDll -OutputType Library
+      Move-Item -LiteralPath $tmpDll -Destination $rmDll -Force
+      Add-Type -Path $rmDll
+    } catch {
+      Add-Type -TypeDefinition $rmSrc
+    }
+  }
   [uint32]$handle=0
   $key=[Text.StringBuilder]::new(33)
   $rc=[DesktopRM]::RmStartSession([ref]$handle,0,$key)

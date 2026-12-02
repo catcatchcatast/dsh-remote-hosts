@@ -27,3 +27,10 @@ Windows 桌面端现可通过远程主机设置重启本机或已连接的桌面
 - 增加基于 `Proxy(NativeBlob)` 的侧栏 Excel 自定义数字格式兼容层（处理小数位 `0`/`#` 混排等 SSF 不支持格式），保持原生 `File` / `FormData` 的 `instanceof Blob` 语义完整。
 - 清理已废弃的旧版外部额度查询路由。
 - 在 `dsh-remote-hosts` 传输与前端冷路径增加零热路径开销的流消费停滞自愈（仅在未消费缓冲 `0 -> 1` 时惰性检测停滞，超时后取消服务端流、清空缓冲、写入脱敏诊断并按冷却与滑窗限流自动触发 `session.resync()`），辅以 `turn/start` / `turn/end` 运行态兜底及被动脱敏 `unhandledrejection` 记录。
+
+# 2026-12-02 远程主机架构提效重构（原语 A/B/C + P9）
+
+- 统一 `lazyCarrier` 传输健康状态机：远端服务端口拒连或流断连时立即切入 `reconnecting` / `offline`（不等待 SSH 隧道退出），并复用既有 `/api/browser-host-hub-rc1/streams` WebSocket 推送 `host/inventory`，消除侧栏与设置页的 4 秒高频 HTTP 轮询；多条聚合流共享单领导者指数退避门（0.5s→30s），人工重连或点选会话立即唤醒。
+- 桌面端与固定端口 SSH 载体重构为单条 SSH 合并 `-L` 隧道与轻量读 `bootstrap-*.json`（持久化本地端口提示，不存凭据），消除远端冷启 Node 与二次握手。
+- 新增 `BrowserHostHub` 物化目录仓库与磁盘索引缓存（`directory-cache.js`）：后端启动异步预热、冷启动渐进直出完整目录不截断、未脏权威主机内存直返避免重复扫盘，并修正离线回退误滤归档会话导致的条数漂移。
+- Windows 桌面重启封装（`desktop-restart.mjs`）增加一次性预编译 DLL 缓存，消除每次重启重复编译耗时。

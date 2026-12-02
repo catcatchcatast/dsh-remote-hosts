@@ -153,9 +153,24 @@ export function RemoteHostsSection({ hostsApi, t }) {
     const releaseInventory = hostsApi.mountStatusView?.()
     requests.current.live = true
     void refresh()
-    const timer = setInterval(() => { void refresh() }, 4000)
+    let unsubPush
+    let debounce
+    const pushSubscribe = typeof globalThis.__DSH_BROWSER_HOST_HUB__?.subscribeHostInventory === 'function'
+      ? globalThis.__DSH_BROWSER_HOST_HUB__.subscribeHostInventory
+      : undefined
+    if (pushSubscribe) {
+      let firstPush = true
+      unsubPush = pushSubscribe(() => {
+        if (firstPush) { firstPush = false; return }
+        if (debounce) clearTimeout(debounce)
+        debounce = setTimeout(() => { debounce = undefined; void refresh() }, 150)
+      })
+    }
+    const timer = setInterval(() => { void refresh() }, pushSubscribe ? 30000 : 4000)
     return () => {
       clearInterval(timer)
+      if (debounce) clearTimeout(debounce)
+      if (unsubPush) { try { unsubPush() } catch {} }
       requests.current.live = false
       requests.current.generation++
       releaseInventory?.()

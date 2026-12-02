@@ -1,7 +1,10 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { once } from 'node:events'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { InteractionView } from './interaction-view.js'
+import { createDirectoryCache } from './directory-cache.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { isCoreInteractionFrame, decodeBrowserInteractionResult, ADMIN_CATALOG_ENDPOINTS } from 'dsh-runtime-interface'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -10,7 +13,7 @@ import { createFileProxyHandler, relayWorkspaceFileBytes, fileProxyBootstrap, FI
 // Public change history: docs/PUBLIC-CHANGES.md
 import { FilePreviewCache } from './file-preview-cache.js'
 import { FILE_PREVIEW_PATH, createFilePreviewHandler } from './file-preview.js'
-import { readBootstrapHostInventory, registerHostInventory } from './host-selector.js'
+import { readBootstrapHostInventory, readInventory, registerHostInventory } from './host-selector.js'
 import { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { CURRENT_RUNTIME_VERSION, LEGACY_RUNTIME_VERSION, canonicalToBrowserWire, createBrowserStreamEncoder, normalizeRuntimeVersion, upstreamToCanonicalWire, wrapHostCarrier, classifyStreamFailure, markStreamFailure, sanitizeStreamFailure, streamFailureDiagnosticCode } from 'dsh-runtime-interface'
@@ -26,7 +29,7 @@ const DEFAULT_BASE_URL = 'http://dsh.invalid/'
 const DEFAULT_API_PREFIX = '/api'
 const DEFAULT_BFF_API_PREFIX = '/api/browser-host-hub-rc1'
 const DEFAULT_RETRY_DELAY_MS = 25
-const DEFAULT_MAX_RETRY_DELAY_MS = 1000
+const DEFAULT_MAX_RETRY_DELAY_MS = 30_000
 const DEFAULT_INITIAL_BASELINE_TIMEOUT_MS = 100
 const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
@@ -52,6 +55,7 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   ...OFFICE_TO_PDF_ENDPOINTS,
   'host/describe',
   'host.describe',
+  'host/inventory',
   'workspace/initializeDefault',
   'workspace/create',
   'workspace/rename',
@@ -129,8 +133,33 @@ const ALLOWLIST = new Set(HOST_RPC_ALLOWLIST)
 const AGGREGATE_UNARY = new Set(['session/list', 'session/search'])
 const MAX_SESSION_LIST_SNAPSHOTS = 64
 const DEFAULT_AGGREGATE_HOST_TIMEOUT_MS = 2_500
+const DEFAULT_HYDRATED_FAST_BOUNDARY_MS = 250
 const DEFAULT_SESSION_LIST_REFRESH_TIMEOUT_MS = 60_000
-const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', '$events'])
+const DIRECTORY_MUTATION_ENDPOINTS = new Set([
+  'session/create',
+  'session/rename',
+  'session/fork',
+  'session/prompt',
+  'workspace/archiveSession',
+  'workspace/unarchiveSession',
+  'workspace/pinSession',
+  'workspace/unpinSession',
+])
+
+function isDefaultSessionListPayload(payload) {
+  if (!isRecord(payload)) return false
+  const args = payload.args
+  if (args === undefined) return true
+  if (!isRecord(args)) return false
+  const keys = Object.keys(args)
+  if (keys.length === 0) return true
+  if (keys.length === 1 && keys[0] === '_request') {
+    const req = args._request
+    return req === undefined || (isRecord(req) && Object.keys(req).length === 0)
+  }
+  return false
+}
+const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', '$events', 'host/inventory'])
 const EVENT_RESULT_ENDPOINT = '$events/result'
 const DIAGNOSTIC_ENDPOINTS = new Set([
   '$events/result',
@@ -1592,7 +1621,64 @@ export function createBrowserBootstrapScript(options = {}) {
   const transport={...(previousTransport && typeof previousTransport==='object' ? previousTransport : {}),fetch:fetchHook,openStream};
   globalThis.__DSH_TRANSPORT__=transport;
   state.transport=transport;
+  const hostInventoryListeners=new Set();
+  let hostInventoryLatest;
+  let hostInventoryAbort;
+  let hostInventoryRunning=false;
+  const startHostInventoryLoop=()=>{
+    if(hostInventoryRunning || hostInventoryListeners.size===0) return;
+    hostInventoryRunning=true;
+    const ctrl=new AbortController();
+    hostInventoryAbort=ctrl;
+    (async()=>{
+      let retryMs=500;
+      try{
+        while(!ctrl.signal.aborted && hostInventoryListeners.size>0){
+          try{
+            const stream=protocolStream('host/inventory',{},ctrl.signal);
+            try{
+              for await(const item of stream){
+                if(ctrl.signal.aborted) break;
+                retryMs=500;
+                if(item && Array.isArray(item.hosts)){
+                  hostInventoryLatest=item.hosts;
+                  for(const fn of [...hostInventoryListeners]){try{fn(item.hosts);}catch{}}
+                }
+              }
+            }finally{await stream.return().catch(()=>{});}
+          }catch{}
+          if(ctrl.signal.aborted || hostInventoryListeners.size===0) break;
+          await new Promise(resolve=>{
+            const t=typeof globalThis.setTimeout==='function' ? globalThis.setTimeout(resolve,retryMs) : undefined;
+            const onAbort=()=>{if(t!==undefined && typeof globalThis.clearTimeout==='function') globalThis.clearTimeout(t);resolve();};
+            ctrl.signal.addEventListener('abort',onAbort,{once:true});
+            if(t===undefined) resolve();
+          });
+          retryMs=Math.min(30000,retryMs*2);
+        }
+      }finally{
+        if(hostInventoryAbort===ctrl) hostInventoryAbort=undefined;
+        hostInventoryRunning=false;
+        if(hostInventoryListeners.size>0) startHostInventoryLoop();
+      }
+    })();
+  };
+  state.subscribeHostInventory=listener=>{
+    if(typeof listener!=='function') return ()=>{};
+    hostInventoryListeners.add(listener);
+    if(Array.isArray(hostInventoryLatest)){try{listener(hostInventoryLatest);}catch{}}
+    startHostInventoryLoop();
+    return ()=>{
+      hostInventoryListeners.delete(listener);
+      if(hostInventoryListeners.size===0 && hostInventoryAbort){
+        try{hostInventoryAbort.abort();}catch{}
+        hostInventoryAbort=undefined;
+      }
+    };
+  };
   state.shutdown=()=>{
+    try{hostInventoryAbort && hostInventoryAbort.abort();}catch{}
+    hostInventoryAbort=undefined;
     for(const record of [...streams.values()]) cancelRecord(record);
     try{socket && socket.close();}catch{}
     socket=undefined;
@@ -1636,9 +1722,28 @@ export class BrowserHostHub {
   #aggregateHostTimeoutMs
   #sessionListRefreshTimeoutMs
   #filePreviewCache
+  #directoryCache
+  #directoryCacheTtlMs = 0
+  #prewarmLifetime
 
   filePreviewCache() { return this.#filePreviewCache ??= new FilePreviewCache() }
   closeFilePreviews() { this.#filePreviewCache?.close() }
+  closeDirectoryCache() {
+    this.#prewarmLifetime?.abort()
+    this.#prewarmLifetime = undefined
+    this.#directoryCache?.close()
+  }
+
+  prewarmDirectory() {
+    if (this.#prewarmLifetime) return
+    this.#prewarmLifetime = new AbortController()
+    const signal = this.#prewarmLifetime.signal
+    const payload = { args: { _request: {} } }
+    const requestKey = JSON.stringify(payload)
+    for (const entry of this.#entries()) {
+      void this.#boundedSessionListHostCall(payload, signal, entry.hostId, requestKey, undefined, true, false).catch(() => {})
+    }
+  }
 
   refreshHostSubscriptions() {
     const previous = this.#hostMembership
@@ -1664,6 +1769,14 @@ export class BrowserHostHub {
     this.#initialBaselineTimeoutMs = Math.max(0, Number.isFinite(options.initialBaselineTimeoutMs) ? options.initialBaselineTimeoutMs : DEFAULT_INITIAL_BASELINE_TIMEOUT_MS)
     this.#aggregateHostTimeoutMs = Math.max(1, Number.isFinite(options.aggregateHostTimeoutMs) ? options.aggregateHostTimeoutMs : DEFAULT_AGGREGATE_HOST_TIMEOUT_MS)
     this.#sessionListRefreshTimeoutMs = Math.max(this.#aggregateHostTimeoutMs, Number.isFinite(options.sessionListRefreshTimeoutMs) ? options.sessionListRefreshTimeoutMs : DEFAULT_SESSION_LIST_REFRESH_TIMEOUT_MS)
+    this.#directoryCacheTtlMs = Number.isFinite(options.directoryCacheTtlMs) ? options.directoryCacheTtlMs : 0
+    this.#directoryCache = options.directoryCache === false
+      ? undefined
+      : createDirectoryCache({
+          cacheFile: options.directoryCacheFile,
+          ttlMs: this.#directoryCacheTtlMs,
+          persistDelayMs: Number.isFinite(options.directoryCachePersistDelayMs) ? options.directoryCachePersistDelayMs : 2_000,
+        })
     this.transport = Object.freeze({ fetch: this.fetch.bind(this), openStream: this.openStream.bind(this) })
   }
 
@@ -1806,6 +1919,7 @@ export class BrowserHostHub {
         mapped = { ...mapped, archivedSessionIds: this.#combinedArchivedSessionIds() }
       }
       const value = this.#encodeBrowser(mapped)
+      if (DIRECTORY_MUTATION_ENDPOINTS.has(endpoint)) this.#directoryCache?.markDirty(hostId)
       this.#recordDiagnostic({ phase: 'request_success', endpoint, hostId, sessionId, durationMs: Date.now() - startedAt })
       return { ok: true, value }
     } catch (error) {
@@ -1902,22 +2016,27 @@ export class BrowserHostHub {
     let unsafeFallback
     const usable = results.flatMap((result, index) => {
       if (requestKey === undefined) return result?.ok === true ? [result] : []
-      const cacheKey = `${entries[index].hostId}\u0000${requestKey}`
+      const hostId = entries[index].hostId
+      const cacheKey = `${hostId}\u0000${requestKey}`
       if (result?.ok === true) return [result]
       const snapshot = this.#sessionListSnapshots.get(cacheKey)
-      if (snapshot === undefined) return []
-      const hostId = entries[index].hostId
-      const versions = this.#sessionListSessionVersions.get(hostId)
-      const items = snapshot.value.items.filter(item => {
-        const rawId = rawSessionIdentity(item.sessionId, hostId, this.#codec)
-        if (this.#archivedSessionIds.get(hostId)?.has(rawId)) return false
-        if ((versions?.get(rawId) ?? 0) !== (snapshot.versions.get(rawId) ?? 0)) {
-          unsafeFallback ??= result?.ok === false ? result : failure(new HostUnavailableError(hostId))
-          return false
-        }
-        return true
-      })
-      return [{ ok: true, value: { ...snapshot.value, items } }]
+      if (snapshot !== undefined) {
+        const versions = this.#sessionListSessionVersions.get(hostId)
+        const items = snapshot.value.items.filter(item => {
+          const rawId = rawSessionIdentity(item.sessionId, hostId, this.#codec)
+          if ((versions?.get(rawId) ?? 0) !== (snapshot.versions.get(rawId) ?? 0)) {
+            unsafeFallback ??= result?.ok === false ? result : failure(new HostUnavailableError(hostId))
+            return false
+          }
+          return true
+        })
+        return [{ ok: true, value: { ...snapshot.value, items } }]
+      }
+      if (isDefaultSessionListPayload(payload)) {
+        const hydrated = this.#directoryCache?.getFallback(hostId)
+        if (hydrated && (hydrated.hydratedFromDisk || this.#directoryCacheTtlMs > 0)) return [{ ok: true, value: { items: hydrated.items } }]
+      }
+      return []
     })
     const successful = usable.filter(result => result.ok === true)
     if (successful.length === 0) return mergeError(results)
@@ -1927,7 +2046,7 @@ export class BrowserHostHub {
 // Public change history: docs/PUBLIC-CHANGES.md
     // Early target eligibility does not restrict an all-success full fallback.
     const complete = (orderedComplete || (orderedTarget && preferred)) && entries.every((_, index) => results[index]?.ok === true) && !signal.aborted
-    if (targetOnly && !complete) {
+    if (targetOnly && !complete && value.items.length <= 1) {
       value.items = value.items.filter(item => item.sessionId === this.#codec.encodeCompositeId(preferred.hostId, preferred.rawId))
       return Object.assign(success(value), { [COLD_DIRECTORY_PHASE]: 'target' })
     }
@@ -1963,6 +2082,7 @@ export class BrowserHostHub {
   }
 
   #recordSessionEvent(hostId, raw) {
+    this.#directoryCache?.applySessionEvent(hostId, raw)
     const sessionId = rawSessionIdentity(sessionIdFromEvent(raw), hostId, this.#codec)
     if (sessionId !== undefined) this.#bumpSessionListSessionVersion(hostId, sessionId)
   }
@@ -2110,6 +2230,11 @@ export class BrowserHostHub {
   }
 
   async #boundedSessionListHostCall(payload, outerSignal, hostId, requestKey, pageId, orderedComplete = false, restoreDirectory = false, onRead) {
+    const defaultList = isDefaultSessionListPayload(payload)
+    if (defaultList && !restoreDirectory && this.#directoryCache) {
+      const fresh = this.#directoryCache.getFresh(hostId)
+      if (fresh !== undefined) return { ok: true, value: fresh }
+    }
     const cacheKey = `${hostId}\u0000${requestKey}`
     let refresh = this.#sessionListRefreshes.get(cacheKey)
     if (refresh?.expired || refresh?.invalidated) {
@@ -2130,7 +2255,10 @@ export class BrowserHostHub {
         .then(result => {
           refresh.completed = true
           refresh.result = result
-          if (this.#sessionListRefreshes.get(cacheKey) === refresh && !refresh.expired && !refresh.invalidated && result.ok === true) this.#rememberSessionListSnapshot(cacheKey, result.value, hostId, startVersions)
+          if (this.#sessionListRefreshes.get(cacheKey) === refresh && !refresh.expired && !refresh.invalidated && result.ok === true) {
+            this.#rememberSessionListSnapshot(cacheKey, result.value, hostId, startVersions)
+            if (defaultList) this.#directoryCache?.recordAuthoritative(hostId, result.value)
+          }
           this.#publishSessionListRefresh(cacheKey, refresh)
           return result
         })
@@ -2160,6 +2288,12 @@ export class BrowserHostHub {
 
     let timer
     let stop
+    const fastHydrated = defaultList && !orderedComplete && !restoreDirectory && this.#directoryCache?.getFallback(hostId)?.hydratedFromDisk === true
+    const hostWaitMs = orderedComplete
+      ? this.#sessionListRefreshTimeoutMs
+      : fastHydrated
+        ? Math.min(this.#aggregateHostTimeoutMs, DEFAULT_HYDRATED_FAST_BOUNDARY_MS)
+        : this.#aggregateHostTimeoutMs
     const boundary = new Promise(resolve => {
       stop = () => resolve(failure(new BrowserHostHubError('browser-host-hub-rc1/host-unavailable', `Host unavailable: ${hostId}`, { hostId })))
       if (outerSignal.aborted) return stop()
@@ -2167,7 +2301,7 @@ export class BrowserHostHub {
       timer = setTimeout(() => {
         refresh.deferred = true
         resolve(failure(new BrowserHostHubError('browser-host-hub-rc1/host-timeout', `Host timed out: ${hostId}`, { hostId })))
-      }, orderedComplete ? this.#sessionListRefreshTimeoutMs : this.#aggregateHostTimeoutMs)
+      }, hostWaitMs)
       timer.unref?.()
     })
     try {
@@ -2239,6 +2373,7 @@ export class BrowserHostHub {
     if (AGGREGATE_UNARY.has(endpoint)) return this.#aggregateCall(endpoint, payload, callSignal)
     let hostId
     try { hostId = this.#selectHost(endpoint, payload) } catch (error) { return failure(error) }
+    try { this.#entry(hostId).carrier.wake?.() } catch { /* host lookup handled in #callHost */ }
     return this.#callHost(endpoint, payload, callSignal, hostId)
   }
 
@@ -2321,8 +2456,12 @@ export class BrowserHostHub {
         if (!failure.recoverable && !await waitForHostReplacement(entry, signal)) break
       }
       if (signal.aborted) break
-      await wait(retry, signal)
-      retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      if (typeof entry?.carrier?.waitReady === 'function') {
+        try { await entry.carrier.waitReady(signal) } catch { if (signal.aborted) break }
+      } else {
+        await wait(retry, signal)
+        retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      }
     }
   }
 
@@ -2440,10 +2579,14 @@ export class BrowserHostHub {
 
   async *#openSessionFollow(hostId, payload, signal) {
     let retry = this.#retryDelayMs
+    let firstAttempt = true
     while (!signal.aborted) {
       let opened = false
+      let entry
       try {
-        const source = await this.#entry(hostId).carrier.open('session/follow', mapPayloadForHost('session/follow', payload, hostId, this.#codec), signal, { diagnosticOwner: 'consumer' })
+        entry = this.#entry(hostId)
+        if (firstAttempt) { firstAttempt = false; entry.carrier.wake?.() }
+        const source = await entry.carrier.open('session/follow', mapPayloadForHost('session/follow', payload, hostId, this.#codec), signal, { diagnosticOwner: 'consumer' })
         for await (const frame of source) { opened = true; yield frame }
         return
       } catch (error) {
@@ -2451,8 +2594,12 @@ export class BrowserHostHub {
         if (opened || !classifyStreamFailure(error).recoverable) throw error
       }
       // 首帧前的只读连接使用既有Host读泵的退避，首帧后由官方流生命周期重开。
-      await wait(retry, signal)
-      retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      if (typeof entry?.carrier?.waitReady === 'function') {
+        try { await entry.carrier.waitReady(signal) } catch { if (signal.aborted) return }
+      } else {
+        await wait(retry, signal)
+        retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      }
     }
   }
 
@@ -2735,6 +2882,7 @@ export class BrowserHostHub {
             }
             this.#registerSessionListTargets(hostId, aggregateState, hostState, generation)
             queue.push({ hostId, frame: { type: 'ready', clientId: raw.clientId, host: { home: raw.host.home } } })
+            if (restoreDirectory) this.#directoryCache?.markDirty(hostId)
             if (restoreDirectory && aggregateState.directoryRefresh) {
               queue.push({ hostId, generation, frame: { type: 'directory-refresh' } })
               restoreDirectory = false
@@ -2796,8 +2944,58 @@ export class BrowserHostHub {
         if (directoryRecovery) await directoryRecovery
       }
       if (signal.aborted || (!recover && !await waitForHostReplacement(entry, signal))) break
-      await wait(retry, signal)
-      retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      if (typeof entry?.carrier?.waitReady === 'function') {
+        try { await entry.carrier.waitReady(signal) } catch { if (signal.aborted) break }
+      } else {
+        await wait(retry, signal)
+        retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+      }
+    }
+  }
+
+  async *#hostInventoryStream(signal) {
+    const queue = new AsyncQueue()
+    let lastJson = ''
+    let unsubs = []
+    let membershipSignal
+    const emit = () => {
+      if (signal.aborted) return
+      const hosts = readInventory(this.#perHost)
+      const json = JSON.stringify(hosts)
+      if (json === lastJson) return
+      lastJson = json
+      queue.push({ type: 'host-inventory', hosts })
+    }
+    const rebind = () => {
+      for (const stop of unsubs) { try { stop() } catch {} }
+      unsubs = []
+      if (signal.aborted) return
+      const source = typeof this.#perHost === 'function' ? this.#perHost() : this.#perHost
+      const entries = source instanceof Map ? [...source.values()] : isRecord(source) ? Object.values(source) : []
+      for (const value of entries) {
+        const target = isRecord(value) && own(value, 'carrier') && isRecord(value.carrier) ? value.carrier : value
+        if (typeof target?.onStateChange === 'function') unsubs.push(target.onStateChange(emit))
+        else if (typeof value?.onStateChange === 'function') unsubs.push(value.onStateChange(emit))
+      }
+      membershipSignal = this.#hostMembership.signal
+      const onMembership = () => { rebind(); emit() }
+      membershipSignal.addEventListener('abort', onMembership, { once: true })
+      unsubs.push(() => membershipSignal.removeEventListener('abort', onMembership))
+    }
+    const onAbort = () => queue.close()
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      rebind()
+      emit()
+      while (!signal.aborted) {
+        const item = await queue.next(signal)
+        if (signal.aborted || item?.done) break
+        yield item.value
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      for (const stop of unsubs) { try { stop() } catch {} }
+      queue.close()
     }
   }
 
@@ -2835,6 +3033,7 @@ export class BrowserHostHub {
         [Symbol.asyncIterator]() { return this },
       }
     }
+    if (endpoint === 'host/inventory') return this.#hostInventoryStream(streamSignal)
     if (endpoint === 'workspace/follow') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapWorkspaceFrame(frame, hostId, this.#codec), () => ({ items: [], archivedSessionIds: [], pins: [], workspaceState: true }), mergeWorkspaceBaselines)
     if (endpoint === 'session/control') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapControlFrame(frame, hostId, this.#codec), () => ({ queues: {}, jobs: {}, projections: {} }), mergeControlBaselines)
     if (endpoint === 'job/list' || endpoint === 'job/follow') {
@@ -2903,7 +3102,13 @@ export function apply(ctx, options = {}) {
   if (!runtimeInterface || typeof runtimeInterface.wrapHostCarrier !== 'function' || typeof runtimeInterface.encodeBrowser !== 'function' || !runtimeInterface.connection || typeof runtimeInterface.connection.requestRejection !== 'function' || typeof runtimeInterface.connection.ownerRequestRejection !== 'function') throw new TypeError('runtimeInterface with owner-authorized connection/wrapHostCarrier/encodeBrowser is required')
   const perHost = options.perHost === undefined ? ctx.perHost : options.perHost
   const webRuntime = { webServer: ctx.webServer, authorizeRequest: request => runtimeInterface.connection.requestRejection(request) }
-  const hub = new BrowserHostHub({ ...options, perHost, runtimeInterface })
+  const hub = new BrowserHostHub({
+    ...options,
+    perHost,
+    runtimeInterface,
+    directoryCacheFile: options.directoryCacheFile ?? join(homedir(), '.dsh', 'cache', 'remote-hosts-directory-v1.json'),
+    directoryCacheTtlMs: options.directoryCacheTtlMs ?? 30_000,
+  })
   const register = () => {
     const disposers = []
     try {
@@ -2912,6 +3117,8 @@ export function apply(ctx, options = {}) {
       disposers.push(registerHostInventory(webRuntime, perHost))
       hub.filePreviewCache()
       disposers.push(() => hub.closeFilePreviews())
+      disposers.push(() => hub.closeDirectoryCache())
+      if (options.prewarmDirectory !== false) hub.prewarmDirectory()
       disposers.push(ctx.webServer.register({ kind: 'prefix', path: FILE_PREVIEW_PATH,
         handler: createFilePreviewHandler(runtimeInterface.connection, perHost, decodeCompositeId, () => hub.filePreviewCache()) }))
       // 存量例外：file-proxy.js 的 raw file carrier 调用受其专属安全边界保护；会话、历史和控制流不走该路径。

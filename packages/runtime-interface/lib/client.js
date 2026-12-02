@@ -279,6 +279,7 @@ window.__ModuleLoader__.load({
 			["ABORT_ERR", "aborted"],
 			["ERR_CANCELED", "aborted"],
 			["ECONNRESET", "transport-disconnected"],
+			["UND_ERR_SOCKET", "transport-disconnected"],
 			["EPIPE", "transport-disconnected"],
 			["ERR_STREAM_PREMATURE_CLOSE", "transport-disconnected"],
 			["ECONNREFUSED", "connect-failed"],

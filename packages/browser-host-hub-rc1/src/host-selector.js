@@ -49,7 +49,7 @@ function hostState(value) {
   return typeof phase === 'string' && phase.trim() ? phase : 'offline'
 }
 
-function readInventory(perHost) {
+export function readInventory(perHost) {
   const seen = new Set()
   const hosts = []
   for (const [rawHostId, value] of inventorySource(perHost)) {
