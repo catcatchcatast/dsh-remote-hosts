@@ -160,15 +160,41 @@ export function RemoteHostsSection({ hostsApi, t }) {
       : undefined
     if (pushSubscribe) {
       let firstPush = true
-      unsubPush = pushSubscribe(() => {
+      unsubPush = pushSubscribe(pushedHosts => {
         if (firstPush) { firstPush = false; return }
-        if (debounce) clearTimeout(debounce)
-        debounce = setTimeout(() => { debounce = undefined; void refresh() }, 150)
+        if (!requests.current.live) return
+        let needsFullRefresh = false
+        setData(prev => {
+          if (!prev || !Array.isArray(prev.hosts) || !Array.isArray(pushedHosts)) {
+            needsFullRefresh = true
+            return prev
+          }
+          const byId = new Map(pushedHosts.map(h => [h.hostId ?? h.id, h]))
+          if (prev.hosts.length !== byId.size || prev.hosts.some(h => !byId.has(h.id ?? h.hostId))) {
+            needsFullRefresh = true
+            return prev
+          }
+          let changed = false
+          const nextHosts = prev.hosts.map(h => {
+            const p = byId.get(h.id ?? h.hostId)
+            if (!p) return h
+            if (p.state === h.state && p.label === h.label) return h
+            changed = true
+            return { ...h, state: p.state, label: p.label }
+          })
+          return changed ? { ...prev, hosts: nextHosts } : prev
+        })
+        if (needsFullRefresh) {
+          if (debounce) clearTimeout(debounce)
+          debounce = setTimeout(() => { debounce = undefined; void refresh() }, 150)
+        }
       })
     }
-    const timer = setInterval(() => { void refresh() }, pushSubscribe ? 30000 : 4000)
+    const timer = pushSubscribe ? undefined : setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh()
+    }, 4000)
     return () => {
-      clearInterval(timer)
+      if (timer !== undefined) clearInterval(timer)
       if (debounce) clearTimeout(debounce)
       if (unsubPush) { try { unsubPush() } catch {} }
       requests.current.live = false

@@ -34,3 +34,10 @@ Windows 桌面端现可通过远程主机设置重启本机或已连接的桌面
 - 桌面端与固定端口 SSH 载体重构为单条 SSH 合并 `-L` 隧道与轻量读 `bootstrap-*.json`（持久化本地端口提示，不存凭据），消除远端冷启 Node 与二次握手。
 - 新增 `BrowserHostHub` 物化目录仓库与磁盘索引缓存（`directory-cache.js`）：后端启动异步预热、冷启动渐进直出完整目录不截断、未脏权威主机内存直返避免重复扫盘，并修正离线回退误滤归档会话导致的条数漂移。
 - Windows 桌面重启封装（`desktop-restart.mjs`）增加一次性预编译 DLL 缓存，消除每次重启重复编译耗时。
+
+# 2026-12-02 关停手机端 + 纯桌面极致高效全链路重构（LOAD155）
+
+- **方案 A 退役手机端**：常规运行时默认不加载、不打包 4 个纯手机端模块（`mobile-controller-compat-rc1`、`mobile-session-sync-rc1`、`mobile-stream-compat-rc1`、`file-upload-compat-rc1`），保留源码供 `DSH_INCLUDE_MOBILE=1` 与显式配置按需恢复；兼容已有配置中的空 `{}` 占位项；`mobile-interactions-compat-rc1` 在纯桌面模式仅保留跨主机审批/提问状态，不启额外 WebSocket 与桥接。彻底消除 24×7 每 5 秒全量 `session.list({})` 轮询及历史事件数组内存泄漏。
+- **传输层与热更安全**：`http-carrier` 改为每主机复用单条 `/api/remote.mux` WebSocket 多路复用全部流（开流 0 RTT）；`lazyCarrier` 按失效实例去重并清理领导者中止监听，修复单次掉线触发多流退避雪崩；SSH 隧道去除 `-v` 并改为静默本地端口探活与快速失败；`BrowserHostHub` 修复 HMR 卸载旧载体时的 0ms 自旋死循环，改为受控退避与及时退出。
+- **后端热路径与 Windows 启动提速**：`mobile-bootstrap-rc1` 将 Windows 19 次串行 PowerShell 调用合并为 1 次 Base64 UTF-8 批处理（彻底免疫中文 GBK 代码页偏差），且发布后立即退出 Worker 释放 V8 Isolate；`diagnostics` 改为内存环形缓冲 + 500ms 异步批量落盘；`directory-cache` 异步落盘 + 按组合 ID 索引实现 $O(1)$ 事件增量维护；`applyAggregateIncrement` 就地增量更新；`file-preview-cache` 元数据 LRU + `utimes` 节流；`html-resources` / `subagent-catalog` 有界并发。
+- **前端零卡顿与压缩打包**：`InputRecall`、`workspace-path-menu`、`workspace-recency`、`model-catalog`、`chat-file-images`、`excel-format-compat` 与 `RemoteHostsSection` 全面消除流式输出期间的无效 React 重渲染、重复 `sessions.list` 扫描与 30 秒冗余轮询；开启 `minify: true` 后前端产物缩小 45%–47%。

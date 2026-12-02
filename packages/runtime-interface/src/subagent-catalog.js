@@ -17,38 +17,57 @@ export function createSubagentCatalogReader(service, agentRegistry, ErrorType) {
     const children = await service.listChildren(parentSessionId, signal)
     signal?.throwIfAborted()
     if (!Array.isArray(children)) throw corrupt()
-    const entries = []
+    const validChildren = []
+    const entries = new Array(children.length)
     const seen = new Set()
-    for (const child of children) {
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index]
       signal?.throwIfAborted()
       if (!child || typeof child.id !== 'string' || !child.id || child.id.length > 4096 || child.id.includes('\0') || seen.has(child.id)) throw corrupt()
       seen.add(child.id)
       if (child.mode !== 'one-shot' && child.mode !== 'continuable') {
-        entries.push({ kind: 'diagnostic', id: child.id, reason: 'unsupported' })
+        entries[index] = { kind: 'diagnostic', id: child.id, reason: 'unsupported' }
         continue
       }
       if ((child.mode === 'continuable' && typeof child.label !== 'string') ||
         (child.label !== undefined && typeof child.label !== 'string')) throw corrupt()
-      let nested
-      try {
-        nested = await service.listChildren(child.id, signal)
-        signal?.throwIfAborted()
-        if (!Array.isArray(nested)) throw corrupt()
-      } catch (error) {
-        cancelled(signal, error)
-        // 公共能力缺失属于全局依赖问题，不能隔离成一个损坏child。
-        if (String(error?.code ?? '').startsWith('SUBAGENT_CONTROL_')) throw unavailable()
-        const reason = error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT' ||
-          (error?.code === 'subagent/catalog-diagnostic' && error?.details?.reason === 'corrupt') ? 'corrupt' : 'unavailable'
-        entries.push({ kind: 'diagnostic', id: child.id, reason })
-        continue
-      }
-      entries.push({
-        kind: 'child', id: child.id, mode: child.mode,
-        ...(child.label === undefined ? {} : { label: child.label }),
-        hasChildren: nested.length > 0,
-      })
+      validChildren.push({ index, child })
     }
+    const CONCURRENCY = 6
+    let cursor = 0
+    let fatalError
+    const worker = async () => {
+      while (!fatalError) {
+        const slot = cursor++
+        if (slot >= validChildren.length) return
+        const { index, child } = validChildren[slot]
+        signal?.throwIfAborted()
+        try {
+          const nested = await service.listChildren(child.id, signal)
+          signal?.throwIfAborted()
+          if (!Array.isArray(nested)) throw corrupt()
+          entries[index] = {
+            kind: 'child', id: child.id, mode: child.mode,
+            ...(child.label === undefined ? {} : { label: child.label }),
+            hasChildren: nested.length > 0,
+          }
+        } catch (error) {
+          if (signal?.aborted || error?.code === 'CANCELLED' || error?.code === 'SESSION_QUERY_ABORTED' || error?.name === 'AbortError') {
+            fatalError = fatalError ?? error
+            return
+          }
+          if (String(error?.code ?? '').startsWith('SUBAGENT_CONTROL_')) {
+            fatalError = fatalError ?? unavailable()
+            return
+          }
+          const reason = error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || error?.code === 'SESSION_QUERY_SOURCE_CONFLICT' ||
+            (error?.code === 'subagent/catalog-diagnostic' && error?.details?.reason === 'corrupt') ? 'corrupt' : 'unavailable'
+          entries[index] = { kind: 'diagnostic', id: child.id, reason }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, validChildren.length) }, worker))
+    if (fatalError) throw fatalError
     signal?.throwIfAborted()
     // 所有异步目录读结束后才取当前注册表；卸载/替换不沿用旧hint。
     const agents = typeof agentRegistry === 'function' ? agentRegistry() : agentRegistry

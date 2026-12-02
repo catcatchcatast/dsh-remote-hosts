@@ -11,6 +11,8 @@ export const editTurnMethods = Object.freeze({
   '/dsh-edit-turn/apply': 'POST',
 })
 
+const MUX_MAX_PAYLOAD = 32 * 1024 * 1024
+
 /** Official, in-memory authenticated loopback carrier; no token logging or RPC replay. */
 export async function createCarrier(origin, authenticatedUrl, WebSocket, signal, { diagnostics, hostId, entryId = randomUUID() } = {}) {
   const base = new URL(origin)
@@ -24,8 +26,6 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
   const recorded = new Set()
   let firstErrorRead
   const trace = (operation, endpoint, readId, metadata = {}) => {
-    // Retain the first error read's terminal close even if a healthy read closed first.
-    // An unsolicited EOF may have no error event; preserve its first close separately.
     const unexpectedEof = operation === 'ws-close' && metadata.closeSource === 'socket-eof' && metadata.cancelSource === 'none'
     const key = unexpectedEof ? 'ws-first-eof' : operation === 'ws-close' && readId === firstErrorRead ? 'ws-error-close' : operation
     if (recorded.has(key)) return
@@ -35,6 +35,159 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
     try { diagnostics?.record({ phase: operation === 'ws-error' ? 'carrier_error' : 'carrier_close',
       endpoint, hostId, entryId, readId, operation, ...metadata }) } catch { /* existing journal is best effort */ }
   }
+
+  // Share ONE multiplexed /api/remote.mux WebSocket per carrier lifetime so opening
+  // additional streams (session/follow, workspace/follow, session/control, $events)
+  // takes 0 RTT instead of dialing a brand new TCP + SSH channel + WS Upgrade each time.
+  const muxUrl = new URL('/api/remote.mux', base).href.replace('http:', 'ws:')
+  let sharedMux
+
+  function closeSharedMux(reason = 'carrier-abort') {
+    const active = sharedMux
+    sharedMux = undefined
+    if (!active) return
+    active.stopTransportProgress()
+    active.closed = true
+    for (const stream of active.streams.values()) {
+      stream.ended = true
+      stream.endSource ??= reason
+      stream.notify()
+    }
+    active.streams.clear()
+    try { active.socket.terminate() } catch { /* ignore */ }
+  }
+
+  const onCarrierAbort = () => closeSharedMux('entry-abort')
+  signal.addEventListener('abort', onCarrierAbort, { once: true })
+
+  function ensureSharedMux() {
+    if (sharedMux && !sharedMux.closed && (sharedMux.socket.readyState === WebSocket.OPEN || sharedMux.socket.readyState === WebSocket.CONNECTING)) {
+      return sharedMux
+    }
+    const socket = new WebSocket(muxUrl, { headers: { Cookie: cookie }, maxPayload: MUX_MAX_PAYLOAD })
+    const streams = new Map()
+    const pendingOpens = []
+    let transport
+    let lastProgressPong = -Infinity
+    const stopTransportProgress = () => {
+      transport?.removeListener('data', onTransportProgress)
+      transport = undefined
+    }
+    const onTransportProgress = bytes => {
+      if (!bytes.length || mux.closed || signal.aborted || socket.readyState !== WebSocket.OPEN) return
+      const now = performance.now()
+      if (now - lastProgressPong < 1000) return
+      lastProgressPong = now
+      socket.pong()
+    }
+    const watchTransportProgress = response => {
+      if (mux.closed || signal.aborted) return
+      transport = response.socket
+      transport.on('data', onTransportProgress)
+    }
+    const mux = {
+      socket,
+      streams,
+      pendingOpens,
+      closed: false,
+      stopTransportProgress,
+      sendFrame(frame) {
+        if (mux.closed) return
+        const payload = JSON.stringify(frame)
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(payload)
+        } else if (socket.readyState === WebSocket.CONNECTING) {
+          pendingOpens.push(payload)
+        }
+      },
+    }
+    sharedMux = mux
+    socket.once('upgrade', watchTransportProgress)
+    socket.on('open', () => {
+      if (mux.closed) return
+      while (pendingOpens.length > 0 && socket.readyState === WebSocket.OPEN) {
+        socket.send(pendingOpens.shift())
+      }
+    })
+    socket.on('message', raw => {
+      let frame
+      try {
+        frame = JSON.parse(raw.toString())
+      } catch {
+        for (const stream of [...streams.values()]) {
+          stream.failure = new Error('CARRIER_STREAM_INVALID')
+          stream.ended = true
+          stream.notify()
+        }
+        closeSharedMux('invalid-frame')
+        return
+      }
+      const stream = streams.get(frame.streamId)
+      if (!stream) return
+      try {
+        if (frame.type === 'item') {
+          stream.receivedItem = true
+          stream.queuedBytes += raw.length
+          if (stream.queuedBytes > stream.maxReadBytes) throw new Error('overflow')
+          stream.queue.push({ value: frame.value, bytes: raw.length })
+        } else if (frame.type === 'end') {
+          stream.ended = true
+          stream.normalEnd = true
+          stream.endSource = 'protocol-end'
+          streams.delete(stream.streamId)
+          trace('ws-end', stream.endpoint, stream.streamId, { closeSource: stream.endSource, cancelSource: stream.cancellation() })
+        } else if (frame.type === 'error') {
+          stream.ended = true
+          stream.endSource = 'protocol-error'
+          stream.failure = Object.assign(new Error(frame.error?.message ?? 'CARRIER_STREAM_ERROR'), { code: frame.error?.code, details: frame.error?.details })
+          streams.delete(stream.streamId)
+        } else {
+          throw new Error('CARRIER_STREAM_INVALID')
+        }
+      } catch {
+        stream.failure = new Error('CARRIER_STREAM_INVALID')
+        stream.ended = true
+        streams.delete(stream.streamId)
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'cancel', streamId: stream.streamId }))
+      }
+      stream.notify()
+    })
+    socket.on('error', error => {
+      const status = Number(/^Unexpected server response: (\d{3})$/.exec(error?.message ?? '')?.[1]) || undefined
+      const anyReceived = [...streams.values()].some(s => s.receivedItem)
+      const stage = anyReceived ? 'live' : 'bootstrap'
+      const transportFailure = classifyStreamFailure(error, { source: 'carrier', stage })
+      const reason = status === 401 || status === 403 ? 'unauthorized' : transportFailure.reason === 'unknown' ? 'transport-disconnected' : transportFailure.reason
+      const classification = classifyStreamFailure({ source: 'carrier', reason }, { stage })
+      const code = { unauthorized: 'runtime-interface/unauthorized', 'resource-limit': 'runtime-interface/buffer-limit', 'invalid-frame': 'runtime-interface/invalid-frame' }[reason] ?? 'transport/disconnected'
+      const failure = markStreamFailure(Object.assign(new Error(reason === 'unauthorized' ? 'CARRIER_STREAM_UNAUTHORIZED' : 'CARRIER_STREAM_DISCONNECTED'), { code, ...(status === undefined ? {} : { httpStatus: status }) }), classification)
+      mux.closed = true
+      if (sharedMux === mux) sharedMux = undefined
+      stopTransportProgress()
+      for (const stream of [...streams.values()]) {
+        stream.failure = failure
+        stream.ended = true
+        stream.endSource = 'socket-error'
+        trace('ws-error', stream.endpoint, stream.streamId, { ...sanitizeTransportDiagnostic({ errorCode: error?.code, httpStatus: status }),
+          source: 'carrier', reason, stage: stream.receivedItem ? 'live' : 'bootstrap', cancelSource: stream.cancellation() })
+        stream.notify()
+      }
+      streams.clear()
+    })
+    socket.on('close', closeCode => {
+      mux.closed = true
+      if (sharedMux === mux) sharedMux = undefined
+      stopTransportProgress()
+      for (const stream of [...streams.values()]) {
+        stream.ended = true
+        trace('ws-close', stream.endpoint, stream.streamId, { closeCode, cancelSource: stream.cancellation(), closeSource: stream.endSource ?? (stream.requestSignal.aborted ? 'caller-abort' : signal.aborted ? 'entry-abort' : 'socket-eof') })
+        stream.notify()
+      }
+      streams.clear()
+    })
+    return mux
+  }
+
   const carrier = {
     async raw(path, init = {}) {
       const url = new URL(path, base)
@@ -87,9 +240,6 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
     async *open(endpoint, payload, requestSignal = signal) {
       if (!/^[a-zA-Z$][a-zA-Z0-9$/]*$/.test(endpoint)) throw new Error('CARRIER_ROUTE_INVALID')
       const streamSignal = AbortSignal.any([signal, requestSignal])
-// Public change history: docs/PUBLIC-CHANGES.md
-      // A shared connection can die while this reader still wants updates.
-      // Preserve caller cancellation; let the interface classify connection loss.
       const throwIfStopped = () => {
         requestSignal.throwIfAborted()
         if (signal.aborted) throw new Error('CARRIER_DISCONNECTED')
@@ -98,101 +248,69 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
       const streamId = randomUUID()
       const maxReadBytes = endpoint === 'session/follow' ? 32 * 1024 * 1024 : 16 * 1024 * 1024
       const cancellation = () => requestSignal.aborted ? 'caller' : signal.aborted ? 'entry' : 'none'
-      const socket = new WebSocket(new URL('/api/remote.mux', base).href.replace('http:', 'ws:'), { headers: { Cookie: cookie }, maxPayload: maxReadBytes })
-      const queue = []
-      let queuedBytes = 0
-      let ended = false
-      let normalEnd = false
-      let failure
-      let endSource
-      let receivedItem = false
+      const mux = ensureSharedMux()
       let wake
-      let transport
-      let lastProgressPong = -Infinity
-      const stopTransportProgress = () => {
-        transport?.removeListener('data', onTransportProgress)
-        transport = undefined
+      let head = 0
+      const stream = {
+        streamId,
+        endpoint,
+        requestSignal,
+        maxReadBytes,
+        cancellation,
+        queue: [],
+        queuedBytes: 0,
+        ended: false,
+        normalEnd: false,
+        failure: undefined,
+        endSource: undefined,
+        receivedItem: false,
+        notify() { wake?.(); wake = undefined },
       }
-      // Control Ping may sit behind an unfinished large frame. Actual incoming
-      // bytes permit one standard empty Pong per second; silence never does.
-      const onTransportProgress = bytes => {
-        if (!bytes.length || ended || streamSignal.aborted || socket.readyState !== WebSocket.OPEN) return
-        const now = performance.now()
-        if (now - lastProgressPong < 1000) return
-        lastProgressPong = now
-        socket.pong()
-      }
-      const watchTransportProgress = response => {
-        if (ended || streamSignal.aborted) return
-        transport = response.socket
-        transport.on('data', onTransportProgress)
-      }
-      socket.once('upgrade', watchTransportProgress)
-      const notify = () => { wake?.(); wake = undefined }
+      mux.streams.set(streamId, stream)
       const abort = () => {
-        ended = true
-        stopTransportProgress()
+        stream.ended = true
+        mux.streams.delete(streamId)
         trace('ws-cancel', endpoint, streamId, { cancelSource: cancellation(), closeSource: requestSignal.aborted ? 'caller-abort' : 'entry-abort' })
-        socket.terminate(); notify()
+        if (!mux.closed && mux.socket.readyState === WebSocket.OPEN) {
+          mux.socket.send(JSON.stringify({ type: 'cancel', streamId }))
+        }
+        stream.notify()
       }
       streamSignal.addEventListener('abort', abort, { once: true })
-      socket.on('open', () => socket.send(JSON.stringify({ type: 'open', streamId, endpoint, payload })))
-      socket.on('message', raw => {
-        try {
-          const frame = JSON.parse(raw.toString())
-          if (frame.streamId !== streamId) return
-          if (frame.type === 'item') {
-            receivedItem = true
-            queuedBytes += raw.length
-            if (queuedBytes > maxReadBytes) throw new Error('overflow')
-            queue.push({ value: frame.value, bytes: raw.length })
-          } else if (frame.type === 'end') {
-            ended = true; stopTransportProgress(); normalEnd = true; endSource = 'protocol-end'
-            trace('ws-end', endpoint, streamId, { closeSource: endSource, cancelSource: cancellation() })
-          }
-          else if (frame.type === 'error') { ended = true; stopTransportProgress(); endSource = 'protocol-error'; failure = Object.assign(new Error(frame.error?.message ?? 'CARRIER_STREAM_ERROR'), { code: frame.error?.code, details: frame.error?.details }) }
-          else throw new Error('CARRIER_STREAM_INVALID')
-        } catch { failure = new Error('CARRIER_STREAM_INVALID'); ended = true; stopTransportProgress(); socket.terminate() }
-        notify()
-      })
-      socket.on('error', error => {
-        const status = Number(/^Unexpected server response: (\d{3})$/.exec(error?.message ?? '')?.[1]) || undefined
-        const stage = receivedItem ? 'live' : 'bootstrap'
-        const transport = classifyStreamFailure(error, { source: 'carrier', stage })
-        const reason = status === 401 || status === 403 ? 'unauthorized' : transport.reason === 'unknown' ? 'transport-disconnected' : transport.reason
-        const classification = classifyStreamFailure({ source: 'carrier', reason }, { stage })
-        const code = { unauthorized: 'runtime-interface/unauthorized', 'resource-limit': 'runtime-interface/buffer-limit', 'invalid-frame': 'runtime-interface/invalid-frame' }[reason] ?? 'transport/disconnected'
-        failure = markStreamFailure(Object.assign(new Error(reason === 'unauthorized' ? 'CARRIER_STREAM_UNAUTHORIZED' : 'CARRIER_STREAM_DISCONNECTED'), { code, ...(status === undefined ? {} : { httpStatus: status }) }), classification)
-        ended = true; stopTransportProgress(); endSource = 'socket-error'
-        trace('ws-error', endpoint, streamId, { ...sanitizeTransportDiagnostic({ errorCode: error?.code, httpStatus: status }),
-          source: 'carrier', reason, stage: receivedItem ? 'live' : 'bootstrap', cancelSource: cancellation() })
-        notify()
-      })
-      socket.on('close', closeCode => {
-        ended = true
-        stopTransportProgress()
-        trace('ws-close', endpoint, streamId, { closeCode, cancelSource: cancellation(), closeSource: endSource ?? (requestSignal.aborted ? 'caller-abort' : signal.aborted ? 'entry-abort' : 'socket-eof') })
-        notify()
-      })
+      mux.sendFrame({ type: 'open', streamId, endpoint, payload })
       try {
         while (true) {
           throwIfStopped()
-          if (failure) throw failure
-          if (queue.length) { const item = queue.shift(); queuedBytes -= item.bytes; yield item.value; continue }
-// Public change history: docs/PUBLIC-CHANGES.md
-          if (ended) { if (normalEnd && (endpoint === 'job/follow' || endpoint === 'userQuestions/attachWait')) return; throw new Error('CARRIER_STREAM_ENDED') }
+          if (stream.failure) throw stream.failure
+          if (head < stream.queue.length) {
+            const item = stream.queue[head++]
+            stream.queuedBytes -= item.bytes
+            if (head >= 64 && head * 2 >= stream.queue.length) {
+              stream.queue.splice(0, head)
+              head = 0
+            } else if (head === stream.queue.length) {
+              stream.queue.length = 0
+              head = 0
+            }
+            yield item.value
+            continue
+          }
+          if (stream.ended) {
+            if (stream.normalEnd && (endpoint === 'job/follow' || endpoint === 'userQuestions/attachWait')) return
+            throw new Error('CARRIER_STREAM_ENDED')
+          }
           await new Promise(resolve => { wake = resolve })
         }
       } finally {
         streamSignal.removeEventListener('abort', abort)
-        socket.removeListener('upgrade', watchTransportProgress)
-        stopTransportProgress()
-        if (!ended) {
-          endSource = 'reader-return'
-          trace('ws-cancel', endpoint, streamId, { closeSource: endSource, cancelSource: cancellation() })
+        mux.streams.delete(streamId)
+        if (!stream.ended) {
+          stream.endSource = 'reader-return'
+          trace('ws-cancel', endpoint, streamId, { closeSource: stream.endSource, cancelSource: cancellation() })
         }
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'cancel', streamId }))
-        socket.terminate()
+        if (!mux.closed && mux.socket.readyState === WebSocket.OPEN) {
+          mux.socket.send(JSON.stringify({ type: 'cancel', streamId }))
+        }
       }
     },
   }

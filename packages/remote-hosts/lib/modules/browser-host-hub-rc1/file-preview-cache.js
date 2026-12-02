@@ -7,6 +7,8 @@ import os from 'node:os'
 
 export const CACHE_WEEK = 7 * 24 * 60 * 60 * 1000
 const CHUNK = 1024 * 1024
+const UTIMES_THROTTLE_MS = 60 * 60 * 1000
+const META_CACHE_MAX = 512
 const keyOf = identity => { const { output, ...source } = identity; return createHash('sha256').update(JSON.stringify(source)).digest('hex') }
 async function waitFor(promise, signal) {
   let abort
@@ -26,6 +28,7 @@ export class FilePreviewCache {
     this.conversionGeneration = 'dsh-local-office-preview-' + randomUUID()
     this.pending = new Map()
     this.active = new Map()
+    this.metaCache = new Map()
     this.ready = mkdir(root, { recursive: true, mode: 0o700 }).then(() => this.clean())
     this.ready.catch(error => console.error('file preview cache:', error.message))
     this.timer = setInterval(() => this.clean().catch(error => console.error('file preview cleanup:', error.message)), CACHE_WEEK)
@@ -163,21 +166,39 @@ export class FilePreviewCache {
   async get(id) {
     if (!/^[a-f0-9]{64}$/.test(id)) return undefined
     try {
-      const identity = JSON.parse(await readFile(path.join(this.root, id + '.json'), 'utf8'))
-      const file = path.join(this.root, id + '.data'), info = await lstat(file)
-      if (!info.isFile() || info.size !== (identity.output?.bytes ?? identity.bytes) || keyOf(identity) !== id) return undefined
-      const date = new Date(this.now())
-      await utimes(path.join(this.root, id + '.json'), date, date)
+      const file = path.join(this.root, id + '.data')
+      const nowMs = this.now()
+      let cached = this.metaCache.get(id)
+      if (!cached) {
+        const identity = JSON.parse(await readFile(path.join(this.root, id + '.json'), 'utf8'))
+        const info = await lstat(file)
+        if (!info.isFile() || info.size !== (identity.output?.bytes ?? identity.bytes) || keyOf(identity) !== id) return undefined
+        cached = { identity, lastTouch: 0 }
+        if (this.metaCache.size >= META_CACHE_MAX) {
+          const oldest = this.metaCache.keys().next().value
+          if (oldest !== undefined) this.metaCache.delete(oldest)
+        }
+        this.metaCache.set(id, cached)
+      }
+      if (nowMs - cached.lastTouch >= UTIMES_THROTTLE_MS) {
+        cached.lastTouch = nowMs
+        const date = new Date(nowMs)
+        await utimes(path.join(this.root, id + '.json'), date, date)
+      }
       this.active.set(id, (this.active.get(id) ?? 0) + 1)
       let released = false
-      return { id, ...identity, file, release: () => {
+      return { id, ...cached.identity, file, release: () => {
         if (released) return
         released = true
         const remaining = this.active.get(id) - 1
         if (remaining) this.active.set(id, remaining)
         else this.active.delete(id)
       } }
-    } catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return undefined; throw error }
+    } catch (error) {
+      this.metaCache.delete(id)
+      if (error.code === 'ENOENT' || error instanceof SyntaxError) return undefined
+      throw error
+    }
   }
 
   async clean() {

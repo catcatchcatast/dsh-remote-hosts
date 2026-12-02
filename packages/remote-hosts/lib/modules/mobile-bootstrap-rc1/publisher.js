@@ -1,10 +1,12 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { Worker } from 'node:worker_threads'
+import { createRequire } from 'node:module'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { fileURLToPath } from 'node:url'
 
 const WORKER_PATH = fileURLToPath(new URL('./bootstrap-publisher-worker.cjs', import.meta.url))
 const STORE_PATH = fileURLToPath(new URL('./bootstrap-store.cjs', import.meta.url))
+const require = createRequire(import.meta.url)
 const DEFAULT_RETRY_BASE_MS = 100
 const DEFAULT_RETRY_MAX_MS = 5000
 const DEFAULT_MAX_ATTEMPTS = 8
@@ -43,6 +45,7 @@ export function createBootstrapPublisher({
   const maxDelay = Math.max(baseDelay, positiveInteger(retryMaxMs, DEFAULT_RETRY_MAX_MS))
   const attempts = positiveInteger(maxAttempts, DEFAULT_MAX_ATTEMPTS)
   let disposed = false
+  let cleanupMeta
   const cancelBuffer = new SharedArrayBuffer(4)
   let worker
   try {
@@ -55,8 +58,26 @@ export function createBootstrapPublisher({
     return () => { disposed = true }
   }
 
+  const runMainThreadCleanup = () => {
+    const meta = cleanupMeta
+    cleanupMeta = undefined
+    if (!meta) return
+    try {
+      const store = require(storePath)
+      store.cleanupPublishedFiles?.(meta)
+    } catch {
+      reportFailure(onFailure, 'BOOTSTRAP_CLEANUP_FAILED')
+    }
+  }
+
   const notify = message => {
-    if (disposed || !message || typeof message !== 'object') return
+    if (!message || typeof message !== 'object') return
+    if (message.type === 'published') {
+      cleanupMeta = message.cleanupMeta
+      if (disposed) runMainThreadCleanup()
+      return
+    }
+    if (disposed) return
     if (message.type === 'failure') reportFailure(onFailure, safeFailureCode(message.code))
   }
   worker.on?.('message', notify)
@@ -76,7 +97,8 @@ export function createBootstrapPublisher({
     if (disposed) return
     disposed = true
     Atomics.store(new Int32Array(cancelBuffer), 0, 1)
-    try { worker.postMessage?.({ type: 'dispose' }) } catch { /* worker may already be exiting */ }
+    try { worker.postMessage?.({ type: 'dispose' }) } catch { /* worker already exited after publish */ }
+    runMainThreadCleanup()
   }
 }
 

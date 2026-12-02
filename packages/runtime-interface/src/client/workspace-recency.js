@@ -58,7 +58,8 @@ export function installWorkspaceRecency(entry, sessionList) {
       setEnabled(active)
       return () => mounted.delete(setEnabled)
     }, [])
-    return createElement(original, enabled && ranked ? { ...props, useWorkspaces } : props)
+    const rankedProps = useMemo(() => ({ ...props, useWorkspaces }), [props, useWorkspaces])
+    return createElement(original, enabled && ranked ? rankedProps : props)
   }
   Object.defineProperty(WorkspaceRecency, RECENCY, { value: true })
   // Hot reload restores the original slot and reuses the wrapper in any still-mounted view.

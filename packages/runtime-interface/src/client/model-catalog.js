@@ -2,17 +2,23 @@
 // Official rc2 resolver binding lives here; callers never receive a resolver or raw RPC.
 // Public change history: docs/PUBLIC-CHANGES.md
 const fail = code => new Error(code)
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
+const utf8Encoder = new TextEncoder()
+const hostCache = new Map()
+const MODEL_SETTINGS_NS = /(?:llm|model|provider|credential|adapter|subscription)/i
 
 export function sessionModelHost(sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 4096) throw fail('MODEL_SESSION_ID_INVALID')
   if (!sessionId.startsWith('rh1.')) return 'local'
+  const cached = hostCache.get(sessionId)
+  if (cached !== undefined) return cached
   const parts = /^rh1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(sessionId)
   if (!parts) throw fail('MODEL_SESSION_ID_INVALID')
   try {
     const decode = value => {
       const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'))
-      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(binary, c => c.charCodeAt(0)))
-      const bytes = new TextEncoder().encode(decoded)
+      const decoded = utf8Decoder.decode(Uint8Array.from(binary, c => c.charCodeAt(0)))
+      const bytes = utf8Encoder.encode(decoded)
       const canonical = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
       if (!decoded || canonical !== value) throw fail('MODEL_SESSION_ID_INVALID')
       return decoded
@@ -20,6 +26,8 @@ export function sessionModelHost(sessionId) {
     const host = decode(parts[1])
     decode(parts[2])
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(host)) throw fail('MODEL_SESSION_ID_INVALID')
+    if (hostCache.size >= 512) hostCache.clear()
+    hostCache.set(sessionId, host)
     return host
   } catch { throw fail('MODEL_SESSION_ID_INVALID') }
 }
@@ -44,7 +52,7 @@ function hostCatalog(rpc, hostId) {
     store.set({ value: null, status: 'idle', error: null })
   }
   const catalog = { store,
-    reasoningFor(selection) { return reasoning.get(JSON.stringify([selection.provider, selection.model])) },
+    reasoningFor(selection) { return reasoning.get(`${selection.provider}\0${selection.model}`) },
     load() {
       if (disposed) return Promise.reject(fail('MODEL_CATALOG_DISPOSED'))
       const state = store.getSnapshot()
@@ -61,7 +69,7 @@ function hostCatalog(rpc, hostId) {
           const value = response?.value
           if (response?.ok !== true || !value || !Array.isArray(value.groups) || !Array.isArray(value.failures) || !Array.isArray(value.routableProviders) || typeof value.default?.provider !== 'string' || typeof value.default?.model !== 'string') throw fail('MODEL_CATALOG_UNAVAILABLE')
           if (ticket === generation && !disposed) {
-            for (const group of value.groups) for (const model of group.models) reasoning.set(JSON.stringify([group.id, model.id]), model.reasoning)
+            for (const group of value.groups) for (const model of group.models) reasoning.set(`${group.id}\0${model.id}`, model.reasoning)
             store.set({ value, status: 'ready', error: null })
           }
           return value
@@ -175,9 +183,25 @@ export function bindHostModelCatalogs(ctx, resolver, rpc) {
     restoreFactory()
     throw error
   }
-  const refresh = () => { for (const catalog of catalogs.values()) catalog.refresh() }
-  const stops = [ctx.on('connection/reset', () => { for (const catalog of catalogs.values()) catalog.resetGeneration() })]
-  for (const event of ['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated']) stops.push(ctx.remote.$on(event, refresh))
+  let refreshTimer
+  const scheduleRefresh = () => {
+    if (refreshTimer !== undefined) return
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined
+      for (const catalog of catalogs.values()) catalog.refresh()
+    }, 80)
+  }
+  const onSettingsUpdated = payload => {
+    const ns = payload?.namespace ?? payload?.documentId ?? payload?.key
+    if (typeof ns === 'string' && ns.length > 0 && !MODEL_SETTINGS_NS.test(ns)) return
+    scheduleRefresh()
+  }
+  const stops = [
+    () => { if (refreshTimer !== undefined) { clearTimeout(refreshTimer); refreshTimer = undefined } },
+    ctx.on('connection/reset', () => { for (const catalog of catalogs.values()) catalog.resetGeneration() }),
+    ctx.remote.$on('settings/document-updated', onSettingsUpdated),
+  ]
+  for (const event of ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']) stops.push(ctx.remote.$on(event, scheduleRefresh))
   return () => {
     for (const stop of stops) if (typeof stop === 'function') stop()
     for (const binding of bindings.values()) binding.release()

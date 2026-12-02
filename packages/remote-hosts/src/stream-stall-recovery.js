@@ -129,6 +129,7 @@ export function installStreamStallRecovery(ctx, options = {}) {
           if (!snap || snap.removed === true || snap.running === true) return
           if (applyRunning(sessionId, session, true, 'turn-start-fallback')) {
             forcedRunning.add(sessionId)
+            pruneOldest(forcedRunning)
           }
         }, runningSyncDelayMs)
         turnTimers.set(sessionId, timer)

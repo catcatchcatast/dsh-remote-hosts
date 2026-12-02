@@ -70,14 +70,14 @@ export class InteractionBridge {
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const runtimeInterface = ctx?.runtimeInterface
   const connection = runtimeInterface?.connection
   const webServer = ctx?.webServer
   if (!connection || typeof connection.requestRejection !== 'function' || typeof connection.authenticatedUrl !== 'function') throw new TypeError('runtimeInterface.connection is required')
   if (webServer?.host !== '127.0.0.1') throw new Error('INTERACTIONS_REQUIRE_LOOPBACK')
+  const enableMobileBridge = config?.mobileBridge === true
   return ctx.effect(() => {
-    const bridge = new InteractionBridge()
     const lifetime = new AbortController()
     const source = runtimeInterface.hostInteractions
     const owner = source && new HostInteractionState({ runtimeEpoch: source.runtimeEpoch })
@@ -89,10 +89,14 @@ export function apply(ctx) {
         } catch {
           if (!lifetime.signal.aborted) console.warn('DSH_HOST_INTERACTIONS_UNAVAILABLE')
         } finally { owner.disconnected() }
-        if (!lifetime.signal.aborted) await delay(1000, undefined, { signal: lifetime.signal })
+        if (!lifetime.signal.aborted) await delay(1000, undefined, { signal: lifetime.signal }).catch(() => {})
       }
     }
     if (owner) runOwner().catch(() => owner.disconnected())
+    if (!enableMobileBridge) {
+      return () => { lifetime.abort(); unregisterPeer() }
+    }
+    const bridge = new InteractionBridge()
     ctx.provide('mobileInteractions', bridge)
     const unregister = webServer.register({ kind: 'exact', path: '/api/respond', handler: async (req, res) => {
       const rejection = connection.requestRejection(req)
@@ -121,14 +125,15 @@ export function apply(ctx) {
             }
           }
         } catch (error) {
-          bridge.disconnect()
           const reason = /^CARRIER_[A-Z_0-9]+$/.test(error?.message ?? '') ? error.message : 'CARRIER_UNAVAILABLE'
           if (!lifetime.signal.aborted && reason !== lastFailure) {
             console.warn(`DSH_MOBILE_INTERACTIONS_UNAVAILABLE ${reason}`)
             lastFailure = reason
           }
-          if (!lifetime.signal.aborted) await delay(1000, undefined, { signal: lifetime.signal })
+        } finally {
+          bridge.disconnect()
         }
+        if (!lifetime.signal.aborted) await delay(1000, undefined, { signal: lifetime.signal }).catch(() => {})
       }
     }
     run().catch(() => bridge.disconnect())

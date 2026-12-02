@@ -5,7 +5,7 @@ import { defineConfig } from 'tsdown'
 export default defineConfig({
   name: 'dsh-runtime-interface/client', entry: { client: 'src/client/entry.js' },
   outDir: 'lib', format: ['cjs'], platform: 'browser', target: 'es2022',
-  dts: false, sourcemap: true, clean: true,
+  dts: false, minify: true, sourcemap: true, clean: true,
   deps: { neverBundle: ['@deepseek-ai/dsh-client-ui-primitives', 'react-dom'] },
   outputOptions: {
     entryFileNames: 'client.js',

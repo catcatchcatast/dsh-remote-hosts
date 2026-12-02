@@ -74,6 +74,7 @@ export function installChatFileLinks(ctx) {
         }),
       )
     }
+    Object.defineProperty(ChatFileLinks, 'name', { value: 'ChatFileLinks' })
     entry.component = ChatFileLinks
     return () => { if (entry.component === ChatFileLinks) entry.component = OfficialFlow }
   })

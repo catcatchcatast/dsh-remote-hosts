@@ -1,69 +1,131 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 const CACHE_VERSION = 1
-const DEFAULT_FRESH_TTL_MS = 30_000
-const DEFAULT_PERSIST_DELAY_MS = 2_000
 const MAX_PERSISTED_ITEMS_PER_HOST = 10_000
+const DEFAULT_PERSIST_DELAY_MS = 2_000
+const DEFAULT_TTL_MS = 30_000
 
 function computeFingerprint(items) {
-  if (!Array.isArray(items) || items.length === 0) return '0'
+  if (!Array.isArray(items) || items.length === 0) return '0:'
+  let first = ''
+  let last = ''
   let running = 0
-  let hash = 2166136261
+  let maxUpdated = 0
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
+    const id = item?.sessionId ?? item?.id ?? ''
+    if (i === 0) first = id
+    if (i === items.length - 1) last = id
     if (item?.running === true) running++
-    const id = String(item?.sessionId ?? item?.id ?? '')
-    const ts = String(item?.updatedAt ?? item?.lastActivityAt ?? item?.createdAt ?? '')
-    const title = String(item?.title ?? '')
-    const archived = item?.archived === true ? '1' : '0'
-    const token = `${id}|${ts}|${title}|${archived}|${item?.running === true ? '1' : '0'}`
-    for (let j = 0; j < token.length; j++) {
-      hash ^= token.charCodeAt(j)
-      hash = Math.imul(hash, 16777619)
+    const updated = Number(item?.updatedAt ?? item?.lastActivityAt ?? 0)
+    if (updated > maxUpdated) maxUpdated = updated
+  }
+  return `${items.length}:${running}:${maxUpdated}:${first}:${last}`
+}
+
+function buildIndex(items) {
+  const byId = new Map()
+  const byRawSuffix = new Map()
+  for (let i = 0; i < items.length; i++) {
+    const id = items[i]?.sessionId ?? items[i]?.id
+    if (typeof id !== 'string') continue
+    byId.set(id, i)
+    if (id.startsWith('rh1.')) {
+      const dot = id.indexOf('.', 4)
+      if (dot > 4) byRawSuffix.set(id.slice(dot + 1), i)
     }
   }
-  return `${items.length}:${running}:${(hash >>> 0).toString(36)}`
+  return { byId, byRawSuffix }
+}
+
+function findItemIndex(entry, targetId) {
+  if (!entry || typeof targetId !== 'string') return -1
+  let idx = entry.byId.get(targetId)
+  if (idx !== undefined) return idx
+  if (entry.byRawSuffix.size > 0) {
+    const b64 = Buffer.from(targetId, 'utf8').toString('base64url')
+    idx = entry.byRawSuffix.get(b64)
+    if (idx !== undefined) return idx
+  }
+  return -1
 }
 
 /**
- * Per-Host materialized directory store with optional atomic disk index cache.
- * - Hydrates in <10ms on backend startup so cold first paint never blocks on slow/offline hosts.
- * - Serves fresh, non-dirty hosts directly from memory (<1ms) to eliminate duplicate full scans.
- * - Preserves exact last authoritative items (including archived) during host outages (0 drift).
+ * Materialized multi-host session directory cache (Primitive C).
+ * - Instant warm start from disk cache on startup (<10ms).
+ * - O(1) indexed event maintenance from live $events (api-session/added|removed|status|activity).
+ * - Non-blocking async disk persistence on normal updates; sync flush only on teardown.
+ * - Never strips archived sessions on offline fallback.
  */
-export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, persistDelayMs = DEFAULT_PERSIST_DELAY_MS } = {}) {
+export function createDirectoryCache({
+  cacheFile,
+  ttlMs = DEFAULT_TTL_MS,
+  persistDelayMs = DEFAULT_PERSIST_DELAY_MS,
+} = {}) {
   const hosts = new Map()
   let persistTimer
   let persistPending = false
+  let persisting = false
 
   function loadFromDisk() {
-    if (!cacheFile || !existsSync(cacheFile)) return 0
+    if (!cacheFile) return
     try {
+      if (!existsSync(cacheFile)) return
       const parsed = JSON.parse(readFileSync(cacheFile, 'utf8'))
-      if (parsed?.version !== CACHE_VERSION || !parsed.hosts || typeof parsed.hosts !== 'object') return 0
-      let loaded = 0
+      if (parsed?.version !== CACHE_VERSION || !parsed.hosts || typeof parsed.hosts !== 'object') return
       for (const [hostId, saved] of Object.entries(parsed.hosts)) {
-        if (!hostId || !Array.isArray(saved?.items)) continue
-        const items = saved.items.slice(0, MAX_PERSISTED_ITEMS_PER_HOST)
+        if (!Array.isArray(saved?.items)) continue
+        const items = saved.items
+        const { byId, byRawSuffix } = buildIndex(items)
         hosts.set(hostId, {
           items,
+          byId,
+          byRawSuffix,
           fingerprint: typeof saved.fingerprint === 'string' ? saved.fingerprint : computeFingerprint(items),
           authoritative: false,
           hydratedFromDisk: true,
           dirty: true,
+          liveEventsHealthy: false,
           syncedAt: 0,
         })
-        loaded += items.length
       }
-      return loaded
-    } catch {
-      return 0
+    } catch { /* ignore corrupted or missing cache file */ }
+  }
+
+  function buildPayload() {
+    const payload = { version: CACHE_VERSION, savedAt: Date.now(), hosts: {} }
+    for (const [hostId, entry] of hosts.entries()) {
+      if (!Array.isArray(entry.items)) continue
+      payload.hosts[hostId] = {
+        fingerprint: entry.fingerprint,
+        items: entry.items.slice(0, MAX_PERSISTED_ITEMS_PER_HOST),
+      }
+    }
+    return payload
+  }
+
+  async function flushAsync() {
+    if (persisting || !persistPending || !cacheFile) return
+    persisting = true
+    try {
+      while (persistPending) {
+        persistPending = false
+        const dir = dirname(cacheFile)
+        await mkdir(dir, { recursive: true })
+        const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
+        await writeFile(tmp, JSON.stringify(buildPayload()), 'utf8')
+        await rename(tmp, cacheFile)
+      }
+    } catch { /* disk index cache is purely an acceleration layer */ }
+    finally {
+      persisting = false
     }
   }
 
-  function flushToDisk() {
+  function flushSync() {
     if (persistTimer !== undefined) {
       clearTimeout(persistTimer)
       persistTimer = undefined
@@ -73,16 +135,8 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
     try {
       const dir = dirname(cacheFile)
       mkdirSync(dir, { recursive: true })
-      const payload = { version: CACHE_VERSION, savedAt: Date.now(), hosts: {} }
-      for (const [hostId, entry] of hosts.entries()) {
-        if (!Array.isArray(entry.items)) continue
-        payload.hosts[hostId] = {
-          fingerprint: entry.fingerprint,
-          items: entry.items.slice(0, MAX_PERSISTED_ITEMS_PER_HOST),
-        }
-      }
       const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
-      writeFileSync(tmp, JSON.stringify(payload), 'utf8')
+      writeFileSync(tmp, JSON.stringify(buildPayload()), 'utf8')
       renameSync(tmp, cacheFile)
     } catch { /* disk index cache is purely an acceleration layer */ }
   }
@@ -93,7 +147,7 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
     if (persistTimer !== undefined) return
     persistTimer = setTimeout(() => {
       persistTimer = undefined
-      flushToDisk()
+      void flushAsync()
     }, persistDelayMs)
     persistTimer.unref?.()
   }
@@ -105,7 +159,9 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
       if (ttlMs <= 0) return undefined
       const entry = hosts.get(hostId)
       if (!entry || !entry.authoritative || entry.dirty) return undefined
-      if (now - entry.syncedAt > ttlMs) return undefined
+      // While the host's live $events stream is healthy, event-maintained directory
+      // state stays fresh without forcing a periodic cross-SSH full rescan.
+      if (!entry.liveEventsHealthy && now - entry.syncedAt > ttlMs) return undefined
       return { items: entry.items }
     },
     getFallback(hostId) {
@@ -116,17 +172,27 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
     hasAnyCachedHost(hostIds) {
       return hostIds.some(id => hosts.has(id))
     },
+    setLiveEventsHealthy(hostId, healthy) {
+      const entry = hosts.get(hostId)
+      if (!entry) return
+      entry.liveEventsHealthy = Boolean(healthy)
+      if (!healthy) entry.dirty = true
+    },
     recordAuthoritative(hostId, value) {
-      const items = Array.isArray(value?.items) ? value.items : []
+      const items = Array.isArray(value?.items) ? [...value.items] : []
       const fingerprint = computeFingerprint(items)
       const prev = hosts.get(hostId)
       const changed = !prev || prev.fingerprint !== fingerprint
+      const { byId, byRawSuffix } = buildIndex(items)
       hosts.set(hostId, {
         items,
+        byId,
+        byRawSuffix,
         fingerprint,
         authoritative: true,
         hydratedFromDisk: false,
         dirty: false,
+        liveEventsHealthy: prev?.liveEventsHealthy ?? false,
         syncedAt: Date.now(),
       })
       if (changed) schedulePersist()
@@ -136,41 +202,60 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
       const entry = hosts.get(hostId)
       if (entry) entry.dirty = true
     },
-    applySessionEvent(hostId, raw) {
+    applySessionEvent(hostId, raw, mappedItem) {
       const entry = hosts.get(hostId)
       if (!entry || !raw || raw.type !== 'emit') return
       const event = raw.event
       const args = raw.args
-      if (event === 'api-session/removed' && typeof args?.[0] === 'string') {
-        const removedId = args[0]
-        const next = entry.items.filter(item => {
-          const id = item?.sessionId ?? item?.id
-          return id !== removedId && !(typeof id === 'string' && id.endsWith('.' + removedId))
-        })
-        if (next.length !== entry.items.length) {
-          entry.items = next
-          entry.fingerprint = computeFingerprint(next)
+      if (event === 'api-session/added' && mappedItem && typeof mappedItem === 'object') {
+        const id = mappedItem.sessionId ?? mappedItem.id
+        if (typeof id === 'string') {
+          const existingIdx = findItemIndex(entry, id)
+          if (existingIdx >= 0) {
+            entry.items[existingIdx] = mappedItem
+          } else {
+            const idx = entry.items.length
+            entry.items.push(mappedItem)
+            entry.byId.set(id, idx)
+            if (id.startsWith('rh1.')) {
+              const dot = id.indexOf('.', 4)
+              if (dot > 4) entry.byRawSuffix.set(id.slice(dot + 1), idx)
+            }
+          }
+          entry.fingerprint = computeFingerprint(entry.items)
           schedulePersist()
         }
-        entry.dirty = true
+        return
+      }
+      if (event === 'api-session/removed' && typeof args?.[0] === 'string') {
+        const idx = findItemIndex(entry, args[0])
+        if (idx >= 0) {
+          entry.items.splice(idx, 1)
+          const rebuilt = buildIndex(entry.items)
+          entry.byId = rebuilt.byId
+          entry.byRawSuffix = rebuilt.byRawSuffix
+          entry.fingerprint = computeFingerprint(entry.items)
+          schedulePersist()
+        }
         return
       }
       if (event === 'api-session/status' && typeof args?.[0] === 'string' && args[1] && typeof args[1] === 'object') {
-        const targetId = args[0]
         const running = args[1].running
         if (typeof running === 'boolean') {
-          let updated = false
-          const next = entry.items.map(item => {
-            const id = item?.sessionId ?? item?.id
-            if (id === targetId || (typeof id === 'string' && id.endsWith('.' + targetId))) {
-              if (item.running !== running) {
-                updated = true
-                return { ...item, running }
-              }
-            }
-            return item
-          })
-          if (updated) entry.items = next
+          const idx = findItemIndex(entry, args[0])
+          if (idx >= 0 && entry.items[idx].running !== running) {
+            entry.items[idx] = { ...entry.items[idx], running }
+          }
+        }
+        return
+      }
+      if (event === 'api-session/activity' && typeof args?.[0] === 'string') {
+        const idx = findItemIndex(entry, args[0])
+        if (idx >= 0) {
+          const ts = typeof args[1] === 'number' ? args[1] : Date.now()
+          if (entry.items[idx].updatedAt !== ts) {
+            entry.items[idx] = { ...entry.items[idx], updatedAt: ts }
+          }
         }
         return
       }
@@ -181,9 +266,9 @@ export function createDirectoryCache({ cacheFile, ttlMs = DEFAULT_FRESH_TTL_MS, 
     removeHost(hostId) {
       if (hosts.delete(hostId)) schedulePersist()
     },
-    flush: flushToDisk,
+    flush: flushSync,
     close() {
-      flushToDisk()
+      flushSync()
     },
   }
 }

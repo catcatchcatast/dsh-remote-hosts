@@ -3,44 +3,52 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { connect as netConnect, createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeRuntimeVersion, createInteractionPeerClient, classifyStreamFailure, markStreamFailure } from 'dsh-runtime-interface'
 import { lazyCarrier } from './lazy-carrier.js'
 
 const BOOTSTRAP_END_SENTINEL = '__DSH_BOOTSTRAP_END__'
+let portCacheMemory
 
 function portCachePath() {
   return join(homedir(), '.dsh-mobile', 'host-port-cache.json')
 }
 
-function readCachedDesktopPort(hostId) {
-  if (!hostId || hostId === 'local') return undefined
+function loadPortCache() {
+  if (portCacheMemory !== undefined) return portCacheMemory
   try {
     const file = portCachePath()
-    if (!existsSync(file)) return undefined
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    const port = parsed?.[hostId]?.port
-    return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : undefined
-  } catch { return undefined }
+    portCacheMemory = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) || {}) : {}
+  } catch { portCacheMemory = {} }
+  return portCacheMemory
+}
+
+function readCachedDesktopPort(hostId) {
+  if (!hostId || hostId === 'local') return undefined
+  const port = loadPortCache()?.[hostId]?.port
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : undefined
 }
 
 function writeCachedDesktopPort(hostId, port, pid) {
   if (!hostId || hostId === 'local' || !Number.isInteger(port) || port < 1024 || port > 65535) return
-  try {
-    const dir = join(homedir(), '.dsh-mobile')
-    mkdirSync(dir, { recursive: true })
-    const file = portCachePath()
-    let data = {}
-    try { if (existsSync(file)) data = JSON.parse(readFileSync(file, 'utf8')) || {} } catch { data = {} }
-    if (data[hostId]?.port === port && data[hostId]?.pid === pid) return
-    data[hostId] = { port, ...(Number.isSafeInteger(pid) ? { pid } : {}), updatedAt: Date.now() }
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
-    renameSync(tmp, file)
-  } catch { /* port cache is purely an acceleration hint */ }
+  const data = loadPortCache()
+  if (data[hostId]?.port === port && data[hostId]?.pid === pid) return
+  data[hostId] = { port, ...(Number.isSafeInteger(pid) ? { pid } : {}), updatedAt: Date.now() }
+  const snapshot = JSON.stringify(data, null, 2)
+  void (async () => {
+    try {
+      const dir = join(homedir(), '.dsh-mobile')
+      await mkdir(dir, { recursive: true })
+      const file = portCachePath()
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+      await writeFile(tmp, snapshot, 'utf8')
+      await rename(tmp, file)
+    } catch { /* port cache is purely an acceleration hint */ }
+  })()
 }
 
 function combinedTunnelBootstrapCommand(target, port) {
@@ -152,31 +160,43 @@ async function forwardPort() {
   return port
 }
 
-function forwardReady(child, signal) {
+function waitLocalForwardPort(child, localPort, signal, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
-    let tail = ''
+    let settled = false
+    let probeTimer
+    let activeSocket
     const finish = error => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      child.stderr.removeListener('data', data)
+      if (probeTimer !== undefined) clearTimeout(probeTimer)
+      try { activeSocket?.destroy() } catch { /* ignore */ }
       child.removeListener('error', fail)
       child.removeListener('close', fail)
       signal.removeEventListener('abort', abort)
       error ? reject(error) : resolve()
     }
-    const data = chunk => {
-      const text = tail + chunk.toString('utf8')
-      tail = text.slice(-256)
-      // OpenSSH 8.9/10.0均在转发成功后进入client_loop，失败由ExitOnForwardFailure退出。
-      if (text.includes('Entering interactive session.')) finish()
-    }
     const fail = () => finish(new Error('SSH_FORWARD_UNAVAILABLE'))
     const abort = () => finish(new Error('CARRIER_DISCONNECTED'))
-    const timer = setTimeout(() => finish(new Error('SSH_FORWARD_TIMEOUT')), 15000)
-    child.stderr.on('data', data)
+    const timer = setTimeout(() => finish(new Error('SSH_FORWARD_TIMEOUT')), timeoutMs)
+    const probe = () => {
+      if (settled) return
+      const socket = netConnect({ host: '127.0.0.1', port: localPort })
+      activeSocket = socket
+      socket.once('connect', () => {
+        socket.destroy()
+        finish()
+      })
+      socket.once('error', () => {
+        socket.destroy()
+        if (!settled) probeTimer = setTimeout(probe, 30)
+      })
+    }
     child.once('error', fail)
     child.once('close', fail)
     signal.addEventListener('abort', abort, { once: true })
-    if (signal.aborted) abort()
+    if (signal.aborted) { abort(); return }
+    probe()
   })
 }
 
@@ -191,17 +211,17 @@ function waitCombinedBootstrap(child, signal, timeoutMs = 15000) {
       child.removeListener('error', onClose)
       child.removeListener('close', onClose)
       signal.removeEventListener('abort', onAbort)
-      error ? reject(error) : resolve(out.slice(0, out.indexOf(BOOTSTRAP_END_SENTINEL)).trim())
+      error ? reject(error) : resolve({ raw: out.slice(0, out.indexOf(BOOTSTRAP_END_SENTINEL)).trim(), gotStdout: bytes > 0 })
     }
     const onData = chunk => {
       bytes += chunk.length
-      if (bytes > 8192) { finish(new Error('SSH_HELPER_UNAVAILABLE')); return }
+      if (bytes > 8192) { finish(Object.assign(new Error('SSH_HELPER_UNAVAILABLE'), { gotStdout: true })); return }
       out += chunk.toString('utf8')
       if (out.includes(BOOTSTRAP_END_SENTINEL)) finish()
     }
-    const onClose = () => finish(new Error('SSH_HELPER_UNAVAILABLE'))
+    const onClose = () => finish(Object.assign(new Error(bytes > 0 ? 'SSH_HELPER_UNAVAILABLE' : 'SSH_FORWARD_UNAVAILABLE'), { gotStdout: bytes > 0 }))
     const onAbort = () => finish(signal.reason)
-    const timer = setTimeout(() => finish(new Error('SSH_HELPER_UNAVAILABLE')), timeoutMs)
+    const timer = setTimeout(() => finish(Object.assign(new Error(bytes > 0 ? 'SSH_HELPER_UNAVAILABLE' : 'SSH_FORWARD_TIMEOUT'), { gotStdout: bytes > 0 })), timeoutMs)
     child.stdout.on('data', onData)
     child.once('error', onClose)
     child.once('close', onClose)
@@ -222,7 +242,7 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
   const candidatePort = target.runtime === 'desktop'
     ? (readCachedDesktopPort(target.id) ?? target.remotePort)
     : target.remotePort
-  const localPort = await forwardPort()
+  let localPort = await forwardPort()
   signal.throwIfAborted()
 
   const wireTunnelLifecycle = child => {
@@ -254,20 +274,20 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
   let record
   let stage = 'FORWARD'
 
-  // Fast Path (Primitive B): ONE single SSH process combines -L port forward + lightweight bootstrap file read (no remote node.exe cold boot!).
+  // Fast Path (Primitive B): ONE single SSH process combines -L port forward + lightweight bootstrap read.
+  // LogLevel=ERROR eliminates -v stderr spam on every HTTP request over the tunnel; receiving
+  // BOOTSTRAP_END_SENTINEL on stdout with ExitOnForwardFailure=yes proves the -L tunnel is bound.
   const combinedCmd = combinedTunnelBootstrapCommand(target, candidatePort)
   const fastChild = spawn(
     'ssh',
-    [...sshArgs(target), '-v', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${candidatePort}`, '-C', target.alias, combinedCmd],
+    [...sshArgs(target), '-o', 'LogLevel=ERROR', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${candidatePort}`, '-C', target.alias, combinedCmd],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
   )
   fastChild.stderr.resume()
   let fastOk = false
+  let fastTransportFailure
   try {
-    const [, rawMaterial] = await Promise.all([
-      forwardReady(fastChild, signal),
-      waitCombinedBootstrap(fastChild, signal),
-    ])
+    const { raw: rawMaterial } = await waitCombinedBootstrap(fastChild, signal)
     signal.throwIfAborted()
     const parsed = JSON.parse(rawMaterial)
     const expectedPort = target.runtime === 'desktop' ? parsed.port : candidatePort
@@ -277,35 +297,45 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
       writeCachedDesktopPort(target.id, record.port, record.pid)
     }
     if (record.port === candidatePort) {
-      // Exact port hit (95% path): keep this SINGLE SSH child alive as the tunnel!
       fastChild.stdout.resume()
       activeChild = fastChild
       activeLifecycle = wireTunnelLifecycle(fastChild)
       target = { ...target, remotePort: record.port }
       fastOk = true
     } else {
-      // Desktop host restarted on a new port: we ALREADY have the fresh bootstrap record, just open -N -L on the new port!
+      // Desktop host restarted on a new port: allocate a fresh local port so we never collide with the exiting SSH child.
       try { fastChild.stdin?.end() } catch { /* ignore */ }
       fastChild.kill()
       target = { ...target, remotePort: record.port }
+      localPort = await forwardPort()
+      signal.throwIfAborted()
       const tunnelChild = spawn(
         'ssh',
-        [...sshArgs(target), '-v', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${record.port}`, '-C', target.alias],
+        [...sshArgs(target), '-o', 'LogLevel=ERROR', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${record.port}`, '-C', target.alias],
         { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] },
       )
       tunnelChild.stderr.resume()
       activeChild = tunnelChild
       activeLifecycle = wireTunnelLifecycle(tunnelChild)
-      await forwardReady(tunnelChild, signal)
+      await waitLocalForwardPort(tunnelChild, localPort, signal)
       signal.throwIfAborted()
       fastOk = true
     }
-  } catch {
+  } catch (error) {
     try { fastChild.stdin?.end() } catch { /* ignore */ }
     try { fastChild.kill() } catch { /* ignore */ }
-    if (lifetime.aborted || signal.aborted) {
-      if (lifetime.aborted) lifetime.throwIfAborted()
+    if (lifetime.aborted) lifetime.throwIfAborted()
+    // Fail-fast on pure network/timeout/unreachable SSH failure instead of spawning a 2nd redundant SSH process.
+    if (!error?.gotStdout && (error?.message === 'SSH_FORWARD_UNAVAILABLE' || error?.message === 'SSH_FORWARD_TIMEOUT') && target.launch !== 'systemd-user') {
+      fastTransportFailure = error
     }
+  }
+
+  if (fastTransportFailure) {
+    const failure = classifyStreamFailure(fastTransportFailure.message === 'SSH_FORWARD_TIMEOUT'
+      ? { code: 'ETIMEDOUT' } : { reason: 'transport-disconnected' })
+    const wrapped = new Error('HOST_CONNECTION_FAILED_FORWARD')
+    throw failure.reason === 'unknown' ? wrapped : markStreamFailure(wrapped, failure)
   }
 
   // Fallback path (exotic shell / missing systemd bootstrap): preserve original 2-step SSH + node readBootstrap behavior
@@ -324,13 +354,14 @@ export async function connectSshCarrier(target, lifetime, createCarrier, WebSock
       }
     }
     signal.throwIfAborted()
-    const child = spawn('ssh', [...sshArgs(target), '-v', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${target.remotePort}`, '-C', target.alias], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+    localPort = await forwardPort()
+    const child = spawn('ssh', [...sshArgs(target), '-o', 'LogLevel=ERROR', '-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-L', `127.0.0.1:${localPort}:127.0.0.1:${target.remotePort}`, '-C', target.alias], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
     child.stderr.resume()
     activeChild = child
     activeLifecycle = wireTunnelLifecycle(child)
     try {
       stage = 'FORWARD'
-      await forwardReady(child, signal)
+      await waitLocalForwardPort(child, localPort, signal)
       signal.throwIfAborted()
       stage = 'BOOTSTRAP_READ'
       let material

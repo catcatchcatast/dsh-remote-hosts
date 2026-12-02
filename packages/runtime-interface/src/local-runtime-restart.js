@@ -45,8 +45,10 @@ function createResponseFinishTracker(webServer) {
 
   const onRequest = (request, response) => {
     if (request?.method !== 'POST' || typeof response?.once !== 'function') return
+    const rawUrl = request.url
+    if (rawUrl !== LOCAL_RESTART_RESPONSE_PATH && (typeof rawUrl !== 'string' || !rawUrl.startsWith(LOCAL_RESTART_RESPONSE_PATH + '?'))) return
     let pathname
-    try { pathname = new URL(request.url ?? '/', 'http://dsh.internal').pathname } catch { return }
+    try { pathname = new URL(rawUrl, 'http://dsh.internal').pathname } catch { return }
     if (pathname !== LOCAL_RESTART_RESPONSE_PATH) return
 
     const record = { claimed: false, settled: false, finished: false, closed: false, onFinish: undefined, onClose: undefined }

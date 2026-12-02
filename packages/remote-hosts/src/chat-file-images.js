@@ -26,9 +26,10 @@ export function installChatFileImages(ctx) {
     function ChatFileImages(props) {
       const delegate = useMarkdownDelegate()
       const images = useMemo(() => forSession(delegate.fileImages), [delegate.fileImages])
+      const nextDelegate = useMemo(() => images === delegate.fileImages ? delegate : { ...delegate, fileImages: images }, [delegate, images])
       const flow = createElement(OfficialFlow, props)
-      return images === delegate.fileImages ? flow :
-        createElement(MarkdownDelegateProvider, { ...delegate, fileImages: images }, flow)
+      return nextDelegate === delegate ? flow :
+        createElement(MarkdownDelegateProvider, nextDelegate, flow)
     }
     entry.component = ChatFileImages
     return () => { if (entry.component === ChatFileImages) entry.component = OfficialFlow }

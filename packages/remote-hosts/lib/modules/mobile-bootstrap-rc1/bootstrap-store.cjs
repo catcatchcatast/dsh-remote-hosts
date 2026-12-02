@@ -8,13 +8,110 @@ const { randomUUID, createHash } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 
 const LIMIT = 4096
+const WINDOWS_PUBLISH_SCRIPT = `
+$ErrorActionPreference='Stop'
+$utf8 = New-Object Text.UTF8Encoding($false)
+$b64 = ([Console]::In.ReadToEnd()).Trim()
+$raw = $utf8.GetString([Convert]::FromBase64String($b64))
+$req = ConvertFrom-Json $raw
+$dir = [string]$req.dir
+$targetPid = [int]$req.pid
+$stamp = (Get-Process -Id $targetPid -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString()
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$allowed = @($sid.Value, 'S-1-5-18')
+
+function Test-SafeAcl($item) {
+  if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'path' }
+  $acl = $item.GetAccessControl()
+  if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'owner' }
+  foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+    if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin $allowed) { return $false }
+  }
+  return $true
+}
+
+function New-ProtectedAcl($isDir) {
+  $sec = if ($isDir) { New-Object Security.AccessControl.DirectorySecurity } else { New-Object Security.AccessControl.FileSecurity }
+  $inh = if ($isDir) { 'ContainerInherit,ObjectInherit' } else { 'None' }
+  $sec.SetOwner($sid)
+  $sec.SetAccessRuleProtection($true, $false)
+  foreach ($id in $allowed) {
+    $rule = New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$id, 'FullControl', $inh, 'None', 'Allow')
+    $sec.AddAccessRule($rule)
+  }
+  return $sec
+}
+
+if (Test-Path -LiteralPath $dir) {
+  $di = Get-Item -LiteralPath $dir -Force
+  if (-not $di.PSIsContainer) { throw 'path' }
+  if (-not (Test-SafeAcl $di)) {
+    $di.SetAccessControl((New-ProtectedAcl $true))
+    if (-not (Test-SafeAcl $di)) { throw 'acl' }
+  }
+} else {
+  [IO.Directory]::CreateDirectory($dir, (New-ProtectedAcl $true)) | Out-Null
+}
+
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+  foreach ($f in $req.files) {
+    $content = ([string]$f.content).Replace('__DSH_PROCESS_STAMP__', $stamp)
+    $bytes = $utf8.GetBytes($content)
+    if ($f.maxBytes -and $bytes.Length -gt [int]$f.maxBytes) { throw 'size' }
+    $target = [IO.Path]::Combine($dir, [string]$f.name)
+    $wantSha = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    if ($f.skipIfSameSha -and (Test-Path -LiteralPath $target)) {
+      $fi = Get-Item -LiteralPath $target -Force
+      if (-not $fi.PSIsContainer -and (Test-SafeAcl $fi)) {
+        $existing = [IO.File]::ReadAllBytes($target)
+        $haveSha = [BitConverter]::ToString($sha.ComputeHash($existing)).Replace('-', '').ToLowerInvariant()
+        if ($haveSha -eq $wantSha) { continue }
+        if ($f.immutable) { throw 'adapter' }
+      }
+    }
+    $tmp = [IO.Path]::Combine($dir, '.' + [Guid]::NewGuid().ToString() + '.tmp')
+    $fsec = New-ProtectedAcl $false
+    $owned = $false
+    $complete = $false
+    try {
+      $stream = [IO.FileStream]::new($tmp, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $fsec)
+      $owned = $true
+      try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+      } finally {
+        $stream.Dispose()
+      }
+      if (Test-Path -LiteralPath $target) {
+        $ti = Get-Item -LiteralPath $target -Force
+        if ($ti.PSIsContainer) { throw 'path' }
+        if (-not (Test-SafeAcl $ti)) {
+          $ti.SetAccessControl($fsec)
+        }
+        [IO.File]::Delete($target)
+      }
+      [IO.File]::Move($tmp, $target)
+      $complete = $true
+    } finally {
+      if ($owned -and -not $complete -and (Test-Path -LiteralPath $tmp)) {
+        [IO.File]::Delete($tmp)
+      }
+    }
+  }
+} finally {
+  $sha.Dispose()
+}
+Write-Output $stamp
+`
+
 function portNumber(value) {
   if (!/^\d{1,5}$/.test(String(value)) || +value < 1 || +value > 65535) throw new Error('BOOTSTRAP_INVALID_PORT')
   return +value
 }
 function ps(script, env = {}, input) {
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    encoding: 'utf8', windowsHide: true, timeout: 10000, maxBuffer: 8192,
+    encoding: 'utf8', windowsHide: true, timeout: 10000, maxBuffer: 65536,
     env: { ...process.env, ...env }, input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
   }).trim()
 }
@@ -37,59 +134,45 @@ function assertOwner(target, directory = false) {
   const result = ps(`$ErrorActionPreference='Stop'; $p=$env:DSH_BOOT_PATH; $i=Get-Item -LiteralPath $p -Force; if(($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'path'}; $a=$i.GetAccessControl(); $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'owner'}; foreach($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){if($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin @($sid.Value,'S-1-5-18')){throw 'acl'}}; 'ok'`, { DSH_BOOT_PATH: target })
   if (result !== 'ok') throw new Error('BOOTSTRAP_UNSAFE_PERMISSIONS')
 }
-function hardenWindowsAcl(target, directory = false) {
-  const st = fs.lstatSync(target)
-  if (st.isSymbolicLink() || (directory ? !st.isDirectory() : !st.isFile())) throw new Error('BOOTSTRAP_UNSAFE_PATH')
-  const securityType = directory ? 'DirectorySecurity' : 'FileSecurity'
-  const inheritance = directory ? 'ContainerInherit,ObjectInherit' : 'None'
-  const result = ps(`$ErrorActionPreference='Stop'; $p=$env:DSH_BOOT_PATH; $i=Get-Item -LiteralPath $p -Force; if(($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'path'}; $old=$i.GetAccessControl(); $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; if($old.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value){throw 'owner'}; $a=New-Object Security.AccessControl.${securityType}; $a.SetOwner($sid); $a.SetAccessRuleProtection($true,$false); foreach($id in @($sid.Value,'S-1-5-18')){$r=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$id,'FullControl','${inheritance}','None','Allow'); $a.AddAccessRule($r)}; $i.SetAccessControl($a); 'ok'`, { DSH_BOOT_PATH: target })
-  if (result !== 'ok') throw new Error('BOOTSTRAP_UNSAFE_PERMISSIONS')
-  assertOwner(target, directory)
-}
-function ensureDirectory(home) {
+function ensureDirectoryPosix(home) {
   const dir = path.join(home, '.dsh-mobile')
   if (fs.existsSync(dir)) {
-    if (process.platform === 'win32') hardenWindowsAcl(dir, true)
-    else assertOwner(dir, true)
+    assertOwner(dir, true)
     return dir
   }
-  if (process.platform === 'win32') {
-    // Directory contains no secrets until its protected ACL has been installed.
-    ps(`$ErrorActionPreference='Stop'; $p=$env:DSH_BOOT_PATH; $s=[Security.Principal.WindowsIdentity]::GetCurrent().User; $a=New-Object Security.AccessControl.DirectorySecurity; $a.SetOwner($s); $a.SetAccessRuleProtection($true,$false); foreach($id in @($s.Value,'S-1-5-18')){$r=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $a.AddAccessRule($r)}; [IO.Directory]::CreateDirectory($p,$a) | Out-Null`, { DSH_BOOT_PATH: dir })
-  } else fs.mkdirSync(dir, { mode: 0o700 })
+  fs.mkdirSync(dir, { mode: 0o700 })
   assertOwner(dir, true)
   return dir
 }
-function atomicPrivateWrite(dir, name, data, immutable = false) {
+function atomicPrivateWritePosix(dir, name, data, immutable = false, skipIfSameSha = false) {
   const target = path.join(dir, name)
+  const buf = Buffer.from(data, 'utf8')
+  if (skipIfSameSha && fs.existsSync(target)) {
+    try {
+      assertOwner(target)
+      const existing = fs.readFileSync(target)
+      if (existing.equals(buf)) return
+      if (immutable) throw new Error('BOOTSTRAP_INVALID_ADAPTER')
+    } catch (error) {
+      if (error?.message === 'BOOTSTRAP_INVALID_ADAPTER') throw error
+    }
+  }
   const temp = path.join(dir, '.' + randomUUID() + '.tmp')
   let fd, owned = false
   try {
-    if (process.platform === 'win32') {
-      // 创建时绑定当前SID，而非采用管理员token的默认BA所有者；正文只经stdin进入同一句柄。
-      const input = Buffer.from(data, 'utf8')
-      const result = ps(`$ErrorActionPreference='Stop'; $p=$env:DSH_BOOT_PATH; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; $a=New-Object Security.AccessControl.FileSecurity; $a.SetOwner($sid); $a.SetAccessRuleProtection($true,$false); foreach($id in @($sid.Value,'S-1-5-18')){$r=New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$id,'FullControl','None','None','Allow'); $a.AddAccessRule($r)}; $owned=$false; $complete=$false; try{$stream=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$a); $owned=$true; try{$inputStream=[Console]::OpenStandardInput(); $inputStream.CopyTo($stream); if($stream.Length -ne [long]$env:DSH_BOOT_LENGTH){throw 'length'}; $stream.Flush($true)}finally{$stream.Dispose()}; $complete=$true}finally{if($owned -and -not $complete){[IO.File]::Delete($p)}}; 'ok'`, { DSH_BOOT_PATH: temp, DSH_BOOT_LENGTH: String(input.length) }, input)
-      if (result !== 'ok') throw new Error('BOOTSTRAP_UNSAFE_PERMISSIONS')
-      owned = true
-      assertOwner(temp)
-    } else {
-      fd = fs.openSync(temp, 'wx', 0o600)
-      owned = true
-      assertOwner(temp)
-      fs.writeFileSync(fd, data, 'utf8')
-      fs.fsyncSync(fd)
-      fs.closeSync(fd); fd = undefined
-    }
+    fd = fs.openSync(temp, 'wx', 0o600)
+    owned = true
+    assertOwner(temp)
+    fs.writeFileSync(fd, buf)
+    fs.fsyncSync(fd)
+    fs.closeSync(fd); fd = undefined
     if (immutable) {
       try { fs.linkSync(temp, target) }
       catch (error) { if (error.code !== 'EEXIST') throw error }
-      if (!readPrivateAdapter(target).equals(Buffer.from(data, 'utf8'))) throw new Error('BOOTSTRAP_INVALID_ADAPTER')
+      if (!readPrivateAdapter(target).equals(buf)) throw new Error('BOOTSTRAP_INVALID_ADAPTER')
       return
     }
-    if (fs.existsSync(target)) {
-      if (process.platform === 'win32') hardenWindowsAcl(target)
-      else assertOwner(target)
-    }
+    if (fs.existsSync(target)) assertOwner(target)
     fs.renameSync(temp, target)
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
@@ -109,27 +192,31 @@ function readPrivateAdapter(target) {
     return buffer.subarray(0, size)
   } finally { fs.closeSync(fd) }
 }
-function validateIdentity(record, port) {
+function validateIdentity(record, port, knownStamp) {
   if (record.version !== 1 || record.port !== port || typeof record.instanceId !== 'string' || !/^[0-9a-f-]{36}$/.test(record.instanceId)) throw new Error('BOOTSTRAP_INVALID_RECORD')
-  let stamp
-  try { stamp = processStamp(record.pid) } catch { throw new Error('BOOTSTRAP_STALE_INSTANCE') }
+  let stamp = knownStamp
+  if (stamp === undefined) {
+    try { stamp = processStamp(record.pid) } catch { throw new Error('BOOTSTRAP_STALE_INSTANCE') }
+  }
   if (!record.processStamp || stamp !== record.processStamp) throw new Error('BOOTSTRAP_STALE_INSTANCE')
   return record
 }
-function validate(record, port) {
-  validateIdentity(record, port)
+function validateUrl(record, port) {
   const u = new URL(record.authenticatedRootUrl)
   if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1' || +u.port !== port || u.pathname !== '/' || u.username || u.password || u.hash || [...u.searchParams.keys()].join(',') !== 'token' || !u.searchParams.get('token')) throw new Error('BOOTSTRAP_INVALID_URL')
   return record
 }
-function readRecord(port, home = os.homedir(), legacy = true) {
+function validate(record, port, knownStamp) {
+  validateIdentity(record, port, knownStamp)
+  return validateUrl(record, port)
+}
+function readRecord(port, home = os.homedir(), legacy = true, dirChecked = false) {
   const selector = port === 'desktop' ? 'desktop' : portNumber(port)
   const dir = path.join(home, '.dsh-mobile')
-  if (process.platform === 'win32') hardenWindowsAcl(dir, true)
-  else assertOwner(dir, true)
+  // Read-only path: verify owner/ACL without rewriting ACLs on every read.
+  if (!dirChecked) assertOwner(dir, true)
   const file = path.join(dir, `bootstrap-${selector}.json`)
-  if (process.platform === 'win32') hardenWindowsAcl(file)
-  else assertOwner(file)
+  assertOwner(file)
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0))
   try {
     const st = fs.fstatSync(fd)
@@ -137,7 +224,7 @@ function readRecord(port, home = os.homedir(), legacy = true) {
     const record = JSON.parse(fs.readFileSync(fd, 'utf8'))
     ;(legacy ? validate : validateIdentity)(record, selector === 'desktop' ? portNumber(record.port) : selector)
     if (selector === 'desktop') {
-      const numeric = readRecord(record.port, home, legacy)
+      const numeric = readRecord(record.port, home, legacy, true)
       if (numeric.instanceId !== record.instanceId || numeric.pid !== record.pid || numeric.processStamp !== record.processStamp || numeric.authenticatedRootUrl !== record.authenticatedRootUrl) throw new Error('BOOTSTRAP_STALE_INSTANCE')
     }
     return record
@@ -148,7 +235,6 @@ function readBootstrap(port, home = os.homedir()) {
   return { version: 1, port: record.port, pid: record.pid, instanceId: record.instanceId, authenticatedRootUrl: record.authenticatedRootUrl }
 }
 async function readBootstrapV2(request, { signal, home = os.homedir() } = {}) {
-  // Only stable interface operations are invoked here; official decoding stays in the published adapter.
   const retryable = new Set(['UNAVAILABLE', 'STALE_INSTANCE', 'TIMEOUT'])
   const codes = new Set(['INVALID_REQUEST', 'UNAVAILABLE', 'UNSAFE_MATERIAL', 'STALE_INSTANCE', 'AUTHENTICATION_FAILED', 'TIMEOUT', 'CANCELLED', 'OUTPUT_TOO_LARGE'])
   const failure = code => ({ version: 2, ok: false, error: { code, retryable: retryable.has(code) } })
@@ -178,32 +264,62 @@ async function readBootstrapV2(request, { signal, home = os.homedir() } = {}) {
     return failure(code)
   }
 }
-function publishBootstrap(port, authenticatedRootUrl, home = os.homedir(), authAdapterSource, profile) {
-  port = portNumber(port)
-  const record = { version: 1, port, pid: process.pid, instanceId: randomUUID(), processStamp: processStamp(process.pid), issuedAt: new Date().toISOString(), authenticatedRootUrl }
-  if (authAdapterSource !== undefined) {
-    if (typeof authAdapterSource !== 'string' || Buffer.byteLength(authAdapterSource) > 65536) throw new Error('BOOTSTRAP_INVALID_ADAPTER')
-    record.authAdapterSha256 = createHash('sha256').update(authAdapterSource).digest('hex')
-  }
-  ;(authAdapterSource === undefined ? validate : validateIdentity)(record, port)
-  const data = JSON.stringify(record)
-  if (Buffer.byteLength(data) > LIMIT) throw new Error('BOOTSTRAP_INVALID_SIZE')
-  const dir = ensureDirectory(home)
-  if (authAdapterSource !== undefined) atomicPrivateWrite(dir, `read-bootstrap-auth-${record.authAdapterSha256}.cjs`, authAdapterSource, true)
-  atomicPrivateWrite(dir, 'read-bootstrap.cjs', fs.readFileSync(__filename, 'utf8'))
-  const names = [`bootstrap-${port}.json`, ...(profile === 'desktop' ? ['bootstrap-desktop.json'] : [])]
-  for (const name of names) atomicPrivateWrite(dir, name, data)
-  return () => {
-    for (const name of names) {
+function cleanupPublishedFiles({ dir, names, instanceId } = {}) {
+  if (!dir || !Array.isArray(names) || !instanceId) return
+  for (const name of names) {
     const file = path.join(dir, name)
     try {
-      assertOwner(file)
-      if (JSON.parse(fs.readFileSync(file, 'utf8')).instanceId === record.instanceId) fs.unlinkSync(file)
-    } catch (error) { if (error.code !== 'ENOENT') throw new Error('BOOTSTRAP_CLEANUP_FAILED') }
+      const st = fs.lstatSync(file)
+      if (st.isSymbolicLink() || !st.isFile()) continue
+      if (JSON.parse(fs.readFileSync(file, 'utf8')).instanceId === instanceId) fs.unlinkSync(file)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('BOOTSTRAP_CLEANUP_FAILED')
     }
   }
 }
-module.exports = { publishBootstrap, readBootstrap, readBootstrapV2, portNumber }
+function publishBootstrap(port, authenticatedRootUrl, home = os.homedir(), authAdapterSource, profile) {
+  port = portNumber(port)
+  const instanceId = randomUUID()
+  const record = { version: 1, port, pid: process.pid, instanceId, processStamp: '__DSH_PROCESS_STAMP__', issuedAt: new Date().toISOString(), authenticatedRootUrl }
+  if (authAdapterSource !== undefined) {
+    if (typeof authAdapterSource !== 'string' || Buffer.byteLength(authAdapterSource) > 65536) throw new Error('BOOTSTRAP_INVALID_ADAPTER')
+    record.authAdapterSha256 = createHash('sha256').update(authAdapterSource).digest('hex')
+  } else {
+    validateUrl(record, port)
+  }
+  const names = [`bootstrap-${port}.json`, ...(profile === 'desktop' ? ['bootstrap-desktop.json'] : [])]
+  const selfSource = fs.readFileSync(__filename, 'utf8')
+  let dir
+  if (process.platform === 'win32') {
+    dir = path.join(home, '.dsh-mobile')
+    const template = JSON.stringify(record)
+    const files = []
+    if (authAdapterSource !== undefined) {
+      files.push({ name: `read-bootstrap-auth-${record.authAdapterSha256}.cjs`, content: authAdapterSource, immutable: true, skipIfSameSha: true })
+    }
+    files.push({ name: 'read-bootstrap.cjs', content: selfSource, immutable: false, skipIfSameSha: true })
+    for (const name of names) {
+      files.push({ name, content: template, immutable: false, skipIfSameSha: false, maxBytes: LIMIT })
+    }
+    const payload = Buffer.from(JSON.stringify({ dir, pid: process.pid, files }), 'utf8').toString('base64')
+    const stamp = ps(WINDOWS_PUBLISH_SCRIPT, {}, payload)
+    if (!stamp) throw new Error('BOOTSTRAP_PUBLISH_FAILED')
+  } else {
+    record.processStamp = processStamp(process.pid)
+    ;(authAdapterSource === undefined ? validate : validateIdentity)(record, port, record.processStamp)
+    const data = JSON.stringify(record)
+    if (Buffer.byteLength(data) > LIMIT) throw new Error('BOOTSTRAP_INVALID_SIZE')
+    dir = ensureDirectoryPosix(home)
+    if (authAdapterSource !== undefined) atomicPrivateWritePosix(dir, `read-bootstrap-auth-${record.authAdapterSha256}.cjs`, authAdapterSource, true, true)
+    atomicPrivateWritePosix(dir, 'read-bootstrap.cjs', selfSource, false, true)
+    for (const name of names) atomicPrivateWritePosix(dir, name, data)
+  }
+  const cleanupMeta = { dir, names, instanceId }
+  const disposer = () => cleanupPublishedFiles(cleanupMeta)
+  disposer.cleanupMeta = cleanupMeta
+  return disposer
+}
+module.exports = { publishBootstrap, readBootstrap, readBootstrapV2, portNumber, cleanupPublishedFiles }
 if (require.main === module) {
   try { process.stdout.write(JSON.stringify(readBootstrap(process.argv[2]))) }
   catch { process.stderr.write('DSH_BOOTSTRAP_UNAVAILABLE\n'); process.exitCode = 1 }

@@ -37,12 +37,20 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
   let gateRelease
   let gateTimer
   let probeLeaderActive = false
+  let leaderAbortCleanup
   let healthyWaiters = []
 
   const stateListeners = new Set()
   const closedEntries = new WeakSet()
+  const failedEntries = new WeakSet()
   const authRecovery = new WeakMap()
   const endpointChecks = new WeakMap()
+
+  function clearLeaderAbort() {
+    const cleanup = leaderAbortCleanup
+    leaderAbortCleanup = undefined
+    cleanup?.()
+  }
 
   function setPhase(next) {
     if (phase === next) return
@@ -74,6 +82,7 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
     if (entry && current !== entry) return
     consecutiveFailures = 0
     probeLeaderActive = false
+    clearLeaderAbort()
     clearGate()
     releaseWaiters()
     if (!disposed && !lifetime.aborted && current) setPhase('connected')
@@ -83,8 +92,15 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
     if (disposed || lifetime.aborted) return
     if (entry && current !== undefined && current !== entry) return
     if (!isTransportDegradation(error)) return
+    // Deduplicate concurrent stream errors from the same dead tunnel entry so a single
+    // disconnect increments consecutiveFailures once instead of jumping straight to 15-30s.
+    if (entry && current === undefined) {
+      if (failedEntries.has(entry)) return
+      failedEntries.add(entry)
+    }
     consecutiveFailures += 1
     probeLeaderActive = false
+    clearLeaderAbort()
     setPhase(consecutiveFailures >= offlineAfter ? 'offline' : 'reconnecting')
     // Release next queued follower into backoff election if the leader just failed
     releaseWaiters()
@@ -138,15 +154,18 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
       if (consecutiveFailures === 0) return
       if (!probeLeaderActive) {
         probeLeaderActive = true
+        clearLeaderAbort()
         // If this leader's caller signal aborts before completing a probe, relinquish leadership immediately.
         if (signal) {
           const onLeaderAbort = () => {
+            leaderAbortCleanup = undefined
             if (probeLeaderActive) {
               probeLeaderActive = false
               releaseWaiters()
             }
           }
           signal.addEventListener('abort', onLeaderAbort, { once: true })
+          leaderAbortCleanup = () => signal.removeEventListener('abort', onLeaderAbort)
         }
         return
       }
@@ -158,6 +177,7 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
     if (disposed || lifetime.aborted) return
     consecutiveFailures = Math.min(consecutiveFailures, 1)
     probeLeaderActive = false
+    clearLeaderAbort()
     clearGate()
     releaseWaiters()
   }
@@ -199,13 +219,20 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
         if (disposed || lifetime.aborted || authenticationFailure) { entry.close(); throw authenticationFailure ?? new Error('HOST_CARRIER_CLOSED') }
         current = entry
         consecutiveFailures = 0
+        probeLeaderActive = false
+        clearLeaderAbort()
         clearGate()
         setPhase('connected')
+        releaseWaiters()
         const ended = () => {
           if (current === entry) {
             current = undefined
-            consecutiveFailures = Math.max(consecutiveFailures, offlineAfter)
+            failedEntries.add(entry)
+            consecutiveFailures = Math.max(consecutiveFailures, 1)
+            probeLeaderActive = false
+            clearLeaderAbort()
             setPhase('offline')
+            releaseWaiters()
           }
         }
         entry.closed?.then(ended, ended)
@@ -213,6 +240,7 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
       }).catch(error => {
         consecutiveFailures += 1
         probeLeaderActive = false
+        clearLeaderAbort()
         if (current === undefined) setPhase('offline')
         releaseWaiters()
         throw error

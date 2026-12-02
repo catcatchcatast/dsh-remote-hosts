@@ -51,12 +51,22 @@ export async function htmlResources(cache, source, host, signal) {
         parser.on('endTag', token=>{if(token.tagName==='style'){style=false;cssReferences(css,add);css=''}})
         await pipeline(createReadStream(entry.file,{encoding:'utf8'}),parser,{signal:current})
       } else if(extension==='css')cssReferences(await readFile(entry.file,'utf8'),add)
-      for(const target of refs){
-        const paths=pathsOf(entry.path),relative=paths.relative(paths.dirname(entry.path),target)
-        const asset=await cache.prepare(source.hostId,source.sessionId,relative,()=>createWorkspaceFileReader(host),current,entry.path)
-        assets[paths.normalize(asset.path)]=asset.id
-        if(/\.(?:css|html?)$/i.test(asset.path))pending.push(asset)
-      }
+      const refList = [...refs]
+      const paths = pathsOf(entry.path)
+      const baseDir = paths.dirname(entry.path)
+      const CONCURRENCY = 4
+      let cursor = 0
+      const workers = Array.from({ length: Math.min(CONCURRENCY, refList.length) }, async () => {
+        while (cursor < refList.length) {
+          current.throwIfAborted()
+          const target = refList[cursor++]
+          const relative = paths.relative(baseDir, target)
+          const asset = await cache.prepare(source.hostId, source.sessionId, relative, () => createWorkspaceFileReader(host), current, entry.path)
+          assets[paths.normalize(asset.path)] = asset.id
+          if (/\.(?:css|html?)$/i.test(asset.path)) pending.push(asset)
+        }
+      })
+      await Promise.all(workers)
     }
     const manifest=JSON.stringify(assets)
     const revision=createHash('sha256').update(manifest).digest('hex')

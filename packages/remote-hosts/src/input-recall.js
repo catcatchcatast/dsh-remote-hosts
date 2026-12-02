@@ -3,14 +3,23 @@ import { createElement, useLayoutEffect, useRef } from 'react'
 import { DraftRecall, extractHistory, hasActiveTriggerToken, upAtLogicalEdge, downAtLogicalEdge } from './third_party/composer-history/recall.ts'
 
 const bindings = new WeakMap()
+const historyCache = new WeakMap()
 const options = { recallWithDraft: 'save', restoreOnEscape: true, edgeMode: 'logical', enableCtrlAlias: false, restoreCaret: false }
 
-/** 只投影已发布的当前Chat人类消息，不拉历史、不保留另一个索引。 */
+/** 只投影已发布的当前Chat人类消息，按 nodes 引用缓存，避免每次按键全量排序。 */
 function historyOf(chat) {
-  if (!chat?.nodes?.values) return []
-  const nodes = [...chat.nodes.values()].filter(node => ['user', 'steering'].includes(node.kind) && node.data?.source?.kind === 'user')
+  const nodesMap = chat?.nodes
+  if (!nodesMap?.values) return []
+  const cached = historyCache.get(nodesMap)
+  if (cached !== undefined) return cached
+  const nodes = []
+  for (const node of nodesMap.values()) {
+    if ((node.kind === 'user' || node.kind === 'steering') && node.data?.source?.kind === 'user') nodes.push(node)
+  }
   nodes.sort((a, b) => a.data.seq - b.data.seq)
-  return extractHistory(nodes.map(node => ({ kind: 'user', texts: node.data.content.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text) })))
+  const result = extractHistory(nodes.map(node => ({ kind: 'user', texts: node.data.content.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text) })))
+  historyCache.set(nodesMap, result)
+  return result
 }
 
 /** 只读原输入的纯文字逻辑位置；Range不是浏览器Selection，生产不写光标。 */
@@ -42,7 +51,7 @@ export function bindInputRecall(card, read) {
   const start = () => { composing = true }
   const end = () => { composing = false; compositionUntil = Date.now() + 10 }
   const keydown = event => {
-    if (!active || event.defaultPrevented || !['ArrowUp', 'ArrowDown', 'Escape'].includes(event.key)) return
+    if (!active || event.defaultPrevented || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown' && event.key !== 'Escape')) return
     const editor = event.target?.closest?.('[data-composer-input][contenteditable="true"]')
     if (!editor || !card.contains(editor) || event.target.closest('[data-composer-overlay]')) return
     const frame = read()
@@ -50,19 +59,26 @@ export function bindInputRecall(card, read) {
     if (scope !== frame.sessionId || actions !== frame.actions) { reset(); scope = frame.sessionId; actions = frame.actions }
     const state = frame.input
     if (state.attachmentIds.length || state.occurrences.length || state.phase !== 'plain') { reset(); return }
-    // useSyncExternalStore尚未提交的同栈连续按键，只承认本次同步setter自己的前态。
     const pending = lastWrite && state.draft === lastWrite.before && state.draftRev === lastWrite.rev
     const draft = pending ? lastWrite.text : state.draft
     recall.noteDraftChange(draft)
     if (lastWrite && !pending && state.draft !== lastWrite.text) lastWrite = undefined
+    const isComposing = composing || Date.now() < compositionUntil || event.isComposing || event.keyCode === 229 || editor.hasAttribute('data-composer-composing')
+    if (isComposing || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
     const { caret, hasSelection } = caretOf(editor, draft)
+    if (hasSelection) return
     const key = event.key === 'ArrowUp' ? 'up' : event.key === 'ArrowDown' ? 'down' : 'escape'
+    const upEdge = upAtLogicalEdge(draft, caret)
+    const downEdge = downAtLogicalEdge(draft, caret)
+    const menuOpen = hasActiveTriggerToken(draft, caret)
+    if (menuOpen) return
+    if (key === 'up' && !upEdge) return
+    if (key === 'down' && !downEdge) return
     const effect = recall[key]({
       key, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
-      isComposing: composing || Date.now() < compositionUntil || event.isComposing || event.keyCode === 229 || editor.hasAttribute('data-composer-composing'),
-      hasSelection, phase: state.phase, menuOpen: hasActiveTriggerToken(draft, caret),
+      isComposing, hasSelection, phase: state.phase, menuOpen,
       draft, caret, history: historyOf(frame.chat),
-      upEdge: upAtLogicalEdge(draft, caret), downEdge: downAtLogicalEdge(draft, caret),
+      upEdge, downEdge,
     })
     if (effect.kind === 'pass') return
     event.preventDefault()
@@ -89,19 +105,26 @@ export function bindInputRecall(card, read) {
   return stop
 }
 
-/** 标准session props是唯一数据入口；隐藏锚点只定位原卡片，不替换编辑器。 */
+/** 隐藏锚点只按需读取最新快照；流式输出与打字期间零 React 重渲染。 */
 export function InputRecall({ sessionId, useSession, useConversation, useInput, inputActions }) {
   const marker = useRef(null)
-  const current = useRef(null)
-  const session = useSession(state => state)
-  const input = useInput(state => state)
-  const chat = useConversation(state => state.views.get('chat'))
-  current.current = { sessionId, input, chat, actions: inputActions }
+  const inputRef = useRef(null)
+  const chatRef = useRef(null)
+  const removed = useSession(state => state.removed)
+  useInput(state => { inputRef.current = state; return 0 })
+  useConversation(state => { chatRef.current = state.views.get('chat'); return 0 })
+  const metaRef = useRef({ sessionId, actions: inputActions })
+  metaRef.current = { sessionId, actions: inputActions }
   useLayoutEffect(() => {
     const card = marker.current?.closest('[data-composer-card]')
-    if (!card || session.removed) return
-    return bindInputRecall(card, () => current.current)
-  }, [sessionId, inputActions, session.removed])
+    if (!card || removed) return
+    return bindInputRecall(card, () => ({
+      sessionId: metaRef.current.sessionId,
+      actions: metaRef.current.actions,
+      input: inputRef.current,
+      chat: chatRef.current,
+    }))
+  }, [sessionId, inputActions, removed])
   return createElement('span', { hidden: true, ref: marker, 'data-dsh-input-recall': '' })
 }
 

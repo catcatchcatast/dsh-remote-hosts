@@ -139,7 +139,6 @@ const DIRECTORY_MUTATION_ENDPOINTS = new Set([
   'session/create',
   'session/rename',
   'session/fork',
-  'session/prompt',
   'workspace/archiveSession',
   'workspace/unarchiveSession',
   'workspace/pinSession',
@@ -324,32 +323,38 @@ export class SessionFollowBootstrapError extends BrowserHostHubError {
   }
 }
 
-function bytesToBase64Url(bytes) {
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+const HOST_PREFIX_CACHE = new Map()
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+
+function hostCompositePrefix(hostId) {
+  let prefix = HOST_PREFIX_CACHE.get(hostId)
+  if (prefix === undefined) {
+    prefix = `rh1.${Buffer.from(hostId, 'utf8').toString('base64url')}.`
+    if (HOST_PREFIX_CACHE.size > 256) HOST_PREFIX_CACHE.clear()
+    HOST_PREFIX_CACHE.set(hostId, prefix)
+  }
+  return prefix
 }
 
-function base64UrlToBytes(value) {
-  if (typeof value !== 'string' || value.length === 0 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new TypeError('invalid rh1 base64url segment')
-  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4)
-  const binary = atob(padded)
-  return Uint8Array.from(binary, char => char.charCodeAt(0))
-}
-
-/** Built-in copy of the strict rh1 codec; runtime-host-hub-rc1 may be injected instead. */
+/** Built-in copy of the strict rh1 codec using native Buffer base64url; runtime-host-hub-rc1 may be injected instead. */
 export function encodeCompositeId(hostId, rawId) {
   assertString(hostId, 'hostId')
   assertString(rawId, 'rawId')
-  return `rh1.${bytesToBase64Url(new TextEncoder().encode(hostId))}.${bytesToBase64Url(new TextEncoder().encode(rawId))}`
+  return hostCompositePrefix(hostId) + Buffer.from(rawId, 'utf8').toString('base64url')
 }
 
 export function decodeCompositeId(value) {
   assertString(value, 'compositeId')
-  const match = /^rh1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(value)
-  if (!match) throw new TypeError('invalid rh1 composite id')
-  const hostId = new TextDecoder().decode(base64UrlToBytes(match[1]))
-  const rawId = new TextDecoder().decode(base64UrlToBytes(match[2]))
+  if (!value.startsWith('rh1.')) throw new TypeError('invalid rh1 composite id')
+  const secondDot = value.indexOf('.', 4)
+  if (secondDot <= 4 || secondDot >= value.length - 1 || value.indexOf('.', secondDot + 1) !== -1) {
+    throw new TypeError('invalid rh1 composite id')
+  }
+  const hostSeg = value.slice(4, secondDot)
+  const rawSeg = value.slice(secondDot + 1)
+  if (!BASE64URL_RE.test(hostSeg) || !BASE64URL_RE.test(rawSeg)) throw new TypeError('invalid rh1 composite id')
+  const hostId = Buffer.from(hostSeg, 'base64url').toString('utf8')
+  const rawId = Buffer.from(rawSeg, 'base64url').toString('utf8')
   if (!hostId || !rawId || encodeCompositeId(hostId, rawId) !== value) throw new TypeError('non-canonical rh1 composite id')
   return { hostId, rawId }
 }
@@ -717,8 +722,8 @@ function mapSessionEvent(raw, hostId, codec) {
 
 function rawSessionIdentity(value, hostId, codec) {
   if (typeof value !== 'string') return undefined
+  if (!value.startsWith('rh1.')) return value
   try {
-    if (!codec.isCompositeId(value)) return value
     const decoded = codec.decodeCompositeId(value)
     return decoded.hostId === hostId ? decoded.rawId : undefined
   } catch {
@@ -810,37 +815,67 @@ function mergeControlBaselines(values) {
   return { queues, jobs, projections }
 }
 
+function cloneMutableBaseline(endpoint, value) {
+  if (endpoint === 'workspace/follow') {
+    return {
+      items: Array.isArray(value?.items) ? [...value.items] : [],
+      archivedSessionIds: Array.isArray(value?.archivedSessionIds) ? [...value.archivedSessionIds] : [],
+      pins: Array.isArray(value?.pins) ? [...value.pins] : [],
+    }
+  }
+  return {
+    queues: { ...(value?.queues ?? {}) },
+    jobs: { ...(value?.jobs ?? {}) },
+    projections: { ...(value?.projections ?? {}) },
+  }
+}
+
 // The official RemoteSnapshotStream accepts one baseline per browser generation.
-// Keep per-Host state current so a late/reconnected Host can join using legal deltas.
+// Mutate private per-Host state in-place in O(1) instead of cloning 2,000+ keys per delta frame.
 function applyAggregateIncrement(endpoint, state, frame) {
   if (endpoint === 'workspace/follow') {
-    const items = [...state.items]
     if (frame.type === 'upsert') {
-      const index = items.findIndex(item => item.workspaceId === frame.workspace.workspaceId)
-      if (index < 0) items.push(frame.workspace)
-      else items[index] = frame.workspace
-    }
-    if (frame.type === 'remove') return { ...state, items: items.filter(item => item.workspaceId !== frame.workspaceId) }
-    if (frame.type === 'order') {
-      const byId = new Map(items.map(item => [item.workspaceId, item]))
+      const index = state.items.findIndex(item => item.workspaceId === frame.workspace.workspaceId)
+      if (index < 0) state.items.push(frame.workspace)
+      else state.items[index] = frame.workspace
+    } else if (frame.type === 'remove') {
+      state.items = state.items.filter(item => item.workspaceId !== frame.workspaceId)
+    } else if (frame.type === 'order') {
+      const byId = new Map(state.items.map(item => [item.workspaceId, item]))
       const ordered = frame.workspaceIds.flatMap(id => byId.has(id) ? [byId.get(id)] : [])
       const included = new Set(frame.workspaceIds)
-      return { ...state, items: [...ordered, ...items.filter(item => !included.has(item.workspaceId))] }
+      state.items = [...ordered, ...state.items.filter(item => !included.has(item.workspaceId))]
+    } else if (frame.type === 'archived') {
+      state.archivedSessionIds = frame.archivedSessionIds
+    } else if (frame.type === 'pins') {
+      state.pins = frame.pins
     }
-    return { ...state, items, archivedSessionIds: frame.type === 'archived' ? frame.archivedSessionIds : state.archivedSessionIds,
-      pins: frame.type === 'pins' ? frame.pins : state.pins }
-  }
-  if (frame.type === 'projection' && Array.isArray(frame.changes)) {
-    for (const change of canonicalControlFrames(frame)) state = applyAggregateIncrement(endpoint, state, change)
     return state
   }
-  if (frame.type === 'queue') return applyControlQueue(state, frame)
-  if (frame.type === 'jobs') return { ...state, jobs: { ...state.jobs, [frame.sessionId]: frame.jobs } }
+  if (frame.type === 'projection' && Array.isArray(frame.changes)) {
+    for (const change of canonicalControlFrames(frame)) applyAggregateIncrement(endpoint, state, change)
+    return state
+  }
+  if (frame.type === 'queue') {
+    state.queues[frame.sessionId] = frame.items
+    if (Number.isSafeInteger(frame.seq) && frame.seq >= 0) {
+      const previous = state.projections[frame.sessionId]
+      state.projections[frame.sessionId] = previous
+        ? { asOfSeq: Math.max(previous.asOfSeq, frame.seq), values: { ...previous.values, inbox: frame.items } }
+        : { asOfSeq: frame.seq, values: { inbox: frame.items } }
+    }
+    return state
+  }
+  if (frame.type === 'jobs') {
+    state.jobs[frame.sessionId] = frame.jobs
+    return state
+  }
   if (frame.type === 'projection') {
-    const previous = state.projections[frame.sessionId] ?? { asOfSeq: -1, values: {} }
-    return { ...state, projections: { ...state.projections, [frame.sessionId]: {
-      asOfSeq: Math.max(previous.asOfSeq, frame.seq), values: { ...previous.values, [frame.key]: frame.value }
-    } } }
+    const previous = state.projections[frame.sessionId]
+    state.projections[frame.sessionId] = previous
+      ? { asOfSeq: Math.max(previous.asOfSeq, frame.seq), values: { ...previous.values, [frame.key]: frame.value } }
+      : { asOfSeq: frame.seq, values: { [frame.key]: frame.value } }
+    return state
   }
   return state
 }
@@ -848,9 +883,12 @@ function applyAggregateIncrement(endpoint, state, frame) {
 function replacementIncrements(endpoint, previous, next, combined, batchedControl) {
   const updates = []
   if (endpoint === 'workspace/follow') {
+    const prevById = new Map(previous.items.map(item => [item.workspaceId, item]))
     const nextIds = new Set(next.items.map(item => item.workspaceId))
     for (const item of previous.items) if (!nextIds.has(item.workspaceId)) updates.push({ type: 'remove', workspaceId: item.workspaceId })
-    for (const workspace of next.items) updates.push({ type: 'upsert', workspace })
+    for (const workspace of next.items) {
+      if (!isDeepStrictEqual(prevById.get(workspace.workspaceId), workspace)) updates.push({ type: 'upsert', workspace })
+    }
     updates.push({ type: 'order', workspaceIds: combined.items.map(item => item.workspaceId) })
     updates.push({ type: 'archived', archivedSessionIds: combined.archivedSessionIds })
     updates.push({ type: 'pins', pins: combined.pins })
@@ -867,17 +905,21 @@ function replacementIncrements(endpoint, previous, next, combined, batchedContro
   }
   for (const sessionId of new Set([...Object.keys(previous.queues), ...Object.keys(next.queues)])) {
     if (batchedControl && next.projections[sessionId]?.values.inbox !== undefined) continue
+    const nextQueue = next.queues[sessionId] ?? []
+    if (isDeepStrictEqual(previous.queues[sessionId] ?? [], nextQueue)) continue
     const seq = next.projections[sessionId]?.asOfSeq
-    updates.push({ type: 'queue', sessionId, items: next.queues[sessionId] ?? [],
+    updates.push({ type: 'queue', sessionId, items: nextQueue,
       ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}) })
   }
   for (const sessionId of new Set([...Object.keys(previous.jobs), ...Object.keys(next.jobs)])) {
-    updates.push({ type: 'jobs', sessionId, jobs: next.jobs[sessionId] ?? [] })
+    const nextJobs = next.jobs[sessionId] ?? []
+    if (isDeepStrictEqual(previous.jobs[sessionId] ?? [], nextJobs)) continue
+    updates.push({ type: 'jobs', sessionId, jobs: nextJobs })
   }
   for (const [sessionId, projection] of Object.entries(next.projections)) {
+    const prior = previous.projections[sessionId]
+    if (prior?.asOfSeq === projection.asOfSeq && isDeepStrictEqual(prior.values, projection.values)) continue
     if (batchedControl) {
-      const prior = previous.projections[sessionId]
-      if (prior?.asOfSeq === projection.asOfSeq && isDeepStrictEqual(prior.values, projection.values)) continue
       const changes = Object.entries(projection.values).map(([key, val]) => ({ key, val }))
       if (changes.length) updates.push({ type: 'projection', sessionId, seq: projection.asOfSeq, changes })
       continue
@@ -2082,7 +2124,10 @@ export class BrowserHostHub {
   }
 
   #recordSessionEvent(hostId, raw) {
-    this.#directoryCache?.applySessionEvent(hostId, raw)
+    const mappedAdded = raw?.type === 'emit' && raw.event === 'api-session/added' && isRecord(raw.args?.[0])
+      ? mapSessionListItem(raw.args[0], hostId, this.#codec)
+      : undefined
+    this.#directoryCache?.applySessionEvent(hostId, raw, mappedAdded)
     const sessionId = rawSessionIdentity(sessionIdFromEvent(raw), hostId, this.#codec)
     if (sessionId !== undefined) this.#bumpSessionListSessionVersion(hostId, sessionId)
   }
@@ -2456,8 +2501,22 @@ export class BrowserHostHub {
         if (!failure.recoverable && !await waitForHostReplacement(entry, signal)) break
       }
       if (signal.aborted) break
+      if (entry?.carrier?.signal?.aborted) {
+        if (!this.#perHost.has(hostId)) break
+        if (this.#perHost.get(hostId) === entry) {
+          await wait(Math.max(100, retry), signal)
+          retry = Math.min(this.#maxRetryDelayMs, Math.max(100, retry * 2))
+          continue
+        }
+      }
       if (typeof entry?.carrier?.waitReady === 'function') {
-        try { await entry.carrier.waitReady(signal) } catch { if (signal.aborted) break }
+        try {
+          await entry.carrier.waitReady(signal)
+        } catch {
+          if (signal.aborted || !this.#perHost.has(hostId)) break
+          await wait(Math.max(100, retry), signal)
+          retry = Math.min(this.#maxRetryDelayMs, Math.max(100, retry * 2))
+        }
       } else {
         await wait(retry, signal)
         retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
@@ -2526,13 +2585,14 @@ export class BrowserHostHub {
         if (endpoint === 'session/control') this.#recordControlFrame(packet.hostId, frame)
         if (frame?.type === 'baseline') {
           const previous = baselineByHost.get(packet.hostId) ?? emptyValue()
-          baselineByHost.set(packet.hostId, frame.value)
+          baselineByHost.set(packet.hostId, cloneMutableBaseline(endpoint, frame.value))
           baselineHosts.add(packet.hostId)
           if (!initial && baselineHosts.size === entries.length) {
             initial = true
             yield this.#encodeBrowser({ type: 'baseline', value: mergeCurrent([...baselineByHost.values()]) })
           } else if (initial) {
-            const updates = replacementIncrements(endpoint, previous, frame.value, mergeCurrent([...baselineByHost.values()]), isWeb022RuntimeVersion(this.#browserVersion))
+            const combined = endpoint === 'workspace/follow' ? mergeCurrent([...baselineByHost.values()]) : undefined
+            const updates = replacementIncrements(endpoint, previous, frame.value, combined, isWeb022RuntimeVersion(this.#browserVersion))
             if (updates === undefined) {
               // A fresh logical control stream alone keeps the SDK's old sequence
               // watermarks. Its event generation owns the native projection reset.
@@ -2791,6 +2851,7 @@ export class BrowserHostHub {
       let entry
       try {
         entry = this.#entry(hostId)
+        if (typeof entry.carrier.waitReady === 'function') await entry.carrier.waitReady(signal)
         const snapshot = await entry.carrier.interactions.read(query, signal)
         if (signal.aborted) break
         for (const frame of view.accept(snapshot)) {
@@ -2882,6 +2943,7 @@ export class BrowserHostHub {
             }
             this.#registerSessionListTargets(hostId, aggregateState, hostState, generation)
             queue.push({ hostId, frame: { type: 'ready', clientId: raw.clientId, host: { home: raw.host.home } } })
+            this.#directoryCache?.setLiveEventsHealthy(hostId, true)
             if (restoreDirectory) this.#directoryCache?.markDirty(hostId)
             if (restoreDirectory && aggregateState.directoryRefresh) {
               queue.push({ hostId, generation, frame: { type: 'directory-refresh' } })
@@ -2926,6 +2988,7 @@ export class BrowserHostHub {
       } finally {
         directoryLife.abort()
         restoreDirectory = true
+        this.#directoryCache?.setLiveEventsHealthy(hostId, false)
         if (hostState.generation === generation) {
           this.#retireSessionListPage(aggregateState, hostState, generation)
           hostState.generation = undefined
@@ -2944,8 +3007,22 @@ export class BrowserHostHub {
         if (directoryRecovery) await directoryRecovery
       }
       if (signal.aborted || (!recover && !await waitForHostReplacement(entry, signal))) break
+      if (entry?.carrier?.signal?.aborted) {
+        if (!this.#perHost.has(hostId)) break
+        if (this.#perHost.get(hostId) === entry) {
+          await wait(Math.max(100, retry), signal)
+          retry = Math.min(this.#maxRetryDelayMs, Math.max(100, retry * 2))
+          continue
+        }
+      }
       if (typeof entry?.carrier?.waitReady === 'function') {
-        try { await entry.carrier.waitReady(signal) } catch { if (signal.aborted) break }
+        try {
+          await entry.carrier.waitReady(signal)
+        } catch {
+          if (signal.aborted || !this.#perHost.has(hostId)) break
+          await wait(Math.max(100, retry), signal)
+          retry = Math.min(this.#maxRetryDelayMs, Math.max(100, retry * 2))
+        }
       } else {
         await wait(retry, signal)
         retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
@@ -3126,7 +3203,9 @@ export function apply(ctx, options = {}) {
       // 原生 Worker 直接上传到 /api；只转发复合会话，本地及其它请求仍走官方处理器。
       const upload = createFileProxyHandler(runtimeInterface.connection, perHost, decodeCompositeId, '')
       disposers.push(ctx.on('connection/request', (request, response, next) => {
-        const url = new URL(request.url, DEFAULT_BASE_URL)
+        const rawUrl = request?.url
+        if (typeof rawUrl !== 'string' || !rawUrl.startsWith(NATIVE_FILE_UPLOAD_PATH)) return next()
+        const url = new URL(rawUrl, DEFAULT_BASE_URL)
         return url.pathname === NATIVE_FILE_UPLOAD_PATH && isCompositeId(url.searchParams.get('sessionId'))
           ? upload(request, response) : next()
       }))

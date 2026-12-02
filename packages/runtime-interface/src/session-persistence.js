@@ -126,6 +126,9 @@ function currentEvents(events) {
 }
 
 function detachedValue(value) {
+  if (value === null || value === undefined) return value
+  const type = typeof value
+  if (type === 'string' || type === 'number' || type === 'boolean') return value
   try {
     return structuredClone(value)
   } catch (error) {

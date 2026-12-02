@@ -5,7 +5,6 @@ const { parentPort, workerData } = require('node:worker_threads')
 
 let disposed = false
 const cancelView = workerData.cancelBuffer instanceof SharedArrayBuffer ? new Int32Array(workerData.cancelBuffer) : undefined
-let disposeWaiter
 let delayTimer
 let delayWaiter
 
@@ -28,13 +27,6 @@ function requestDispose() {
     delayWaiter?.(false)
     delayWaiter = undefined
   }
-  disposeWaiter?.()
-  disposeWaiter = undefined
-}
-
-function waitForDispose() {
-  if (disposed || cancelView && Atomics.load(cancelView, 0) === 1) return Promise.resolve()
-  return new Promise(resolve => { disposeWaiter = resolve })
 }
 
 function waitForRetry(milliseconds) {
@@ -54,26 +46,22 @@ function closeWorker() {
 }
 
 async function run() {
-  let disposer
   const baseDelay = Number.isSafeInteger(workerData.retryBaseMs) && workerData.retryBaseMs > 0 ? workerData.retryBaseMs : 100
   const maxDelay = Number.isSafeInteger(workerData.retryMaxMs) && workerData.retryMaxMs >= baseDelay ? workerData.retryMaxMs : 5000
   const maxAttempts = Number.isSafeInteger(workerData.maxAttempts) && workerData.maxAttempts > 0 ? workerData.maxAttempts : 8
   for (let attempt = 1; !disposed && (!cancelView || Atomics.load(cancelView, 0) !== 1) && attempt <= maxAttempts; attempt++) {
     try {
       const store = require(workerData.storePath)
-      disposer = store.publishBootstrap(workerData.port, workerData.authenticatedRootUrl, workerData.home, workerData.authAdapterSource, workerData.profile)
+      const disposer = store.publishBootstrap(workerData.port, workerData.authenticatedRootUrl, workerData.home, workerData.authAdapterSource, workerData.profile)
       if (disposed || cancelView && Atomics.load(cancelView, 0) === 1) {
         try { disposer?.() } catch { send({ type: 'failure', code: 'BOOTSTRAP_CLEANUP_FAILED' }) }
         return
       }
-      send({ type: 'published' })
-      await waitForDispose()
-      if (disposer) {
-        try { disposer() } catch { send({ type: 'failure', code: 'BOOTSTRAP_CLEANUP_FAILED' }) }
-      }
+      // Hand off lightweight cleanup metadata to the parent and exit immediately
+      // so the worker V8 isolate does not stay resident for the whole host lifetime.
+      send({ type: 'published', cleanupMeta: disposer?.cleanupMeta })
       return
     } catch (error) {
-      disposer = undefined
       if (disposed) return
       send({ type: 'failure', code: safeFailureCode(error) })
       if (attempt >= maxAttempts) return

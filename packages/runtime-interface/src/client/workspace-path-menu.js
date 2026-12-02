@@ -50,6 +50,7 @@ function installWorkspaceGroupMenu({ document, actions, workspaces, slots, local
   let current, disposed = false
   function clear() { const old = current; current = undefined; old?.stop() }
   function onClick(event) {
+    if (!event.target?.closest?.('[data-sidebar-list-area]')) return
     const trigger = event.target?.closest?.('button')
     const row = trigger?.closest('[role="treeitem"][data-row-key^="workspace:"]')
     const lane = row?.querySelector('span[class$="_rowActions"]')
@@ -133,11 +134,15 @@ export function installWorkspacePathMenus(ctx) {
     return notice ? createElement(Toast, { key: notice.sequence, text: t(notice.action + 'Failed'), onDone() { if (notices.getSnapshot() === notice) notices.set(null) } }) : null
   }))
   function PathItem({ sessionId, useMenuOpenState, t, action }) {
-    useSyncExternalStore(ctx.get('sessions').list.subscribe, ctx.get('sessions').list.getSnapshot)
-    const hooks = actions.face()?.hooks
+    const sessionsList = ctx.get('sessions').list
+    // Subscribe only to this session's own cwd string so updates to 3,274 other sessions cause 0 re-renders.
+    useSyncExternalStore(sessionsList.subscribe, () => sessionsList.getSnapshot()?.byId?.[sessionId]?.cwd)
+    const face = actions.face()
+    const hooks = face?.hooks
     for (const key of ['openInAppApps', 'openInAppLaunch']) useSyncExternalStore(hooks?.[key]?.subscribe ?? emptySubscribe, hooks?.[key]?.getSnapshot ?? emptySnapshot)
     const [, setOpen] = useMenuOpenState()
-    if (!actions.resolve('session', sessionId) || (action === 'open' && !actions.canOpen('session', sessionId))) return null
+    const target = actions.resolve('session', sessionId)
+    if (!target || (action === 'open' && !actions.canOpen('session', sessionId))) return null
     return createElement(MenuItemButton, { icon: createElement(action === 'copy' ? IconCopyOutlineRegular : IconFolderOpenRegular), onSelect() {
       setOpen(false)
       void actions.run(action, 'session', sessionId).catch(() => reportFailure(action))

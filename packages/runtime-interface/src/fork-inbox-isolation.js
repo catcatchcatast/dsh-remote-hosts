@@ -17,18 +17,22 @@ export function createForkInboxIsolationPort(ctx, { upstreamVersion, persistence
       signal?.throwIfAborted()
       // Read the durability boundary, not deprecated synchronous log snapshots.
       await scope.sessions.flush(session)
-      const { events } = await persistence.readFrom(session.id)
+      const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(message => message.id)
+      // When the child inbox is empty (the common fork case), avoid decompressing
+      // and cloning the entire inherited 0..cut parent history; only verify own events.
+      const { events } = pending.length === 0
+        ? await persistence.readFrom(session.id, cut)
+        : await persistence.readFrom(session.id)
       signal?.throwIfAborted()
       if (disposed) return
-      const own = events.slice(cut)
+      const own = pending.length === 0 ? events : events.slice(cut)
       if (own[0]?.seq !== cut || own[0]?.type !== 'session/end-seed' || own[0]?.data?.inherited !== true) {
         throw new Error('fork isolation: invalid inherited seed boundary')
       }
       if (own.some(event => event.type === 'turn/start')) throw new Error('fork isolation: agent published after first child turn')
       const inserted = rows => rows.flatMap(event => event.type === 'agent/inbox/spliced' ? (event.data?.inserted ?? []).map(message => message.id) : [])
-      const inherited = new Set(inserted(events.slice(0, cut)))
-      for (const id of inserted(own)) inherited.delete(id)
-      const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(message => message.id)
+      const inherited = pending.length === 0 ? new Set() : new Set(inserted(events.slice(0, cut)))
+      if (inherited.size > 0) for (const id of inserted(own)) inherited.delete(id)
       const eligible = new Set(pending.filter(id => inherited.has(id)))
       const facts = Object.freeze({ inheritedMessageIds: Object.freeze([...eligible]) })
       const selected = await selectInheritedMessages(facts)

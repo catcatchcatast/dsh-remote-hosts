@@ -277,3 +277,232 @@ test('Primitive C: materialized directory cache delivers instant full list on co
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+
+import { createDirectoryCache } from '../packages/browser-host-hub-rc1/src/directory-cache.js'
+import { encodeCompositeId } from '../packages/browser-host-hub-rc1/src/index.js'
+import { apply as applyInteractions } from '../packages/mobile-interactions-compat-rc1/src/index.js'
+import { createCarrier } from '../packages/runtime-interface/src/http-carrier.js'
+import { createDiagnosticJournal } from '../packages/runtime-interface/src/diagnostics.js'
+
+test('LOAD155 Option A: mobile-interactions defaults to desktop-only HostInteractionState (zero /api/respond, zero loopback WS)', async () => {
+  const registeredRoutes = []
+  let peerRegistered = 0
+  let hostOpenCalls = 0
+  let disposed = false
+  const ctx = {
+    webServer: {
+      host: '127.0.0.1',
+      port: 3080,
+      register(route) { registeredRoutes.push(route.path); return () => {} },
+    },
+    runtimeInterface: {
+      connection: { requestRejection: () => undefined, authenticatedUrl: u => u },
+      hostInteractions: {
+        runtimeEpoch: 'epoch-1',
+        async *open(signal) {
+          hostOpenCalls++
+          await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+        },
+      },
+      registerHostInteractions() { peerRegistered++; return () => { disposed = true } },
+    },
+    provide() { throw new Error('mobileInteractions must NOT be provided in default desktop-only mode') },
+    effect(fn) {
+      const cleanup = fn()
+      return cleanup
+    },
+  }
+  const cleanup = applyInteractions(ctx)
+  await delay(20)
+  assert.equal(peerRegistered, 1)
+  assert.equal(hostOpenCalls, 1)
+  assert.deepEqual(registeredRoutes, [], 'must not register /api/respond in default desktop mode')
+  cleanup()
+  assert.equal(disposed, true)
+})
+
+test('LOAD155: directory-cache O(1) composite-ID event maintenance & liveEventsHealthy bypasses 30s TTL', async () => {
+  const cid1 = encodeCompositeId('ubuntu', 'sess-1')
+  const cid2 = encodeCompositeId('ubuntu', 'sess-2')
+  const cache = createDirectoryCache({ ttlMs: 10 })
+  cache.recordAuthoritative('ubuntu', { items: [{ sessionId: cid1, title: 'S1', running: false, updatedAt: 100 }] })
+  cache.setLiveEventsHealthy('ubuntu', true)
+
+  // Raw ID from $events updates composite-ID item in O(1)
+  cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/status', args: ['sess-1', { running: true }] })
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.[0]?.running, true, 'liveEventsHealthy serves fresh past 10ms TTL and updates composite item')
+
+  // api-session/added inserts new item without dirtying
+  cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/added', args: [{ sessionId: 'sess-2' }] }, { sessionId: cid2, title: 'S2', running: false })
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.length, 2)
+
+  // api-session/removed removes by raw ID
+  cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/removed', args: ['sess-1'] })
+  assert.deepEqual(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.map(i => i.sessionId), [cid2])
+
+  // Disconnect invalidates healthy flag
+  cache.setLiveEventsHealthy('ubuntu', false)
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999), undefined)
+  cache.close()
+})
+
+test('LOAD155: lazyCarrier deduplicates concurrent failures on a single dead entry (no backoff avalanche)', async () => {
+  const life = new AbortController()
+  let resolveClosed
+  const carrier = lazyCarrier(async () => ({
+    entryId: 'dead-1',
+    closed: new Promise(resolve => { resolveClosed = resolve }),
+    close() {},
+    carrier: {
+      upstreamVersion: '0.2.2-rc.5',
+      async call() { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) },
+      async *open() { throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) },
+    },
+  }), life.signal, { probeBackoffMs: [30, 5000, 10000, 30000], offlineThreshold: 2, jitterRatio: 0 })
+
+  await carrier.connect()
+  assert.equal(carrier.getState(), 'connected')
+  // Tunnel drops -> sets current=undefined & consecutiveFailures=1
+  resolveClosed()
+  await delay(10)
+  // Now 4 concurrent streams fail on that same dead entry; must stay at backoff step 0 (30ms), NOT jump to 5000-30000ms!
+  const t0 = Date.now()
+  await carrier.waitReady(life.signal)
+  const waited = Date.now() - t0
+  assert.ok(waited < 400, `expected first-tier ~30ms backoff after single drop, waited ${waited}ms`)
+  life.abort()
+})
+
+test('LOAD155: http-carrier multiplexes multiple streams over ONE shared /api/remote.mux WebSocket', async () => {
+  const origFetch = globalThis.fetch
+  let socketsCreated = 0
+  const openedFrames = []
+  const cancelledFrames = []
+
+  class MockMuxSocket extends EventEmitter {
+    static OPEN = 1
+    static CONNECTING = 0
+    readyState = 1
+    constructor() {
+      super()
+      socketsCreated++
+      queueMicrotask(() => this.emit('open'))
+    }
+    send(text) {
+      const msg = JSON.parse(text)
+      if (msg.type === 'open') {
+        openedFrames.push(msg)
+        queueMicrotask(() => {
+          this.emit('message', Buffer.from(JSON.stringify({ type: 'item', streamId: msg.streamId, value: { ok: msg.endpoint } })))
+        })
+      } else if (msg.type === 'cancel') {
+        cancelledFrames.push(msg)
+      }
+    }
+    terminate() { this.readyState = 3; this.emit('close', 1006) }
+    pong() {}
+  }
+
+  globalThis.fetch = async () => ({
+    status: 303,
+    headers: {
+      getSetCookie: () => ['dsh_sid=test-cookie; HttpOnly'],
+      get: k => k.toLowerCase() === 'location' ? '/' : null,
+    },
+    body: { cancel: async () => {} },
+  })
+  const life = new AbortController()
+  try {
+    const carrier = await createCarrier('http://127.0.0.1:43210', 'http://127.0.0.1:43210/?token=abc', MockMuxSocket, life.signal)
+    const it1 = carrier.open('workspace/follow', { args: {} })[Symbol.asyncIterator]()
+    const it2 = carrier.open('session/control', { args: {} })[Symbol.asyncIterator]()
+    const [r1, r2] = await Promise.all([it1.next(), it2.next()])
+    assert.deepEqual(r1.value, { ok: 'workspace/follow' })
+    assert.deepEqual(r2.value, { ok: 'session/control' })
+    assert.equal(socketsCreated, 1, 'both concurrent streams must reuse ONE /api/remote.mux WebSocket')
+    await it1.return()
+    assert.equal(cancelledFrames.length, 1)
+    // Shared WS stays alive for a 3rd stream with 0 extra WS handshakes!
+    const it3 = carrier.open('$events', { args: {} })[Symbol.asyncIterator]()
+    const r3 = await it3.next()
+    assert.deepEqual(r3.value, { ok: '$events' })
+    assert.equal(socketsCreated, 1, '3rd stream must still reuse the SAME shared WebSocket')
+    await it2.return()
+    await it3.return()
+  } finally {
+    life.abort()
+    globalThis.fetch = origFetch
+  }
+})
+
+test('LOAD155: diagnostics journal persists asynchronously without blocking record()', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-diag-'))
+  const file = path.join(tmpDir, 'diag.jsonl')
+  try {
+    const journal = createDiagnosticJournal({ file })
+    journal.record({ phase: 'request_start', endpoint: 'session/list', hostId: 'ubuntu' })
+    journal.record({ phase: 'request_success', endpoint: 'session/list', hostId: 'ubuntu', durationMs: 12 })
+    assert.equal(journal.snapshot().events.length, 2)
+    await journal.flush()
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 2)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+
+test('LOAD155: BrowserHostHub does not spin-loop when a host carrier is disposed during HMR', async () => {
+  const hostLife = new AbortController()
+  let openCalls = 0
+  const carrier = {
+    upstreamVersion: '0.2.2-rc.5',
+    runtimeInterfaceCarrier: true,
+    signal: hostLife.signal,
+    async call() { return { ok: true, value: {} } },
+    async waitReady() {
+      if (hostLife.signal.aborted) throw new Error('HOST_CARRIER_CLOSED')
+    },
+    async *open() {
+      openCalls++
+      hostLife.signal.throwIfAborted()
+      yield { type: 'baseline', value: { queues: {}, jobs: {}, projections: {} } }
+      await new Promise((_, reject) => hostLife.signal.addEventListener('abort', () => reject(hostLife.signal.reason), { once: true }))
+    },
+  }
+  const hub = new BrowserHostHub({ perHost: new Map([['ubuntu', carrier]]) })
+  const streamLife = new AbortController()
+  const it = hub.openStream('session/control', { args: {} }, streamLife.signal)[Symbol.asyncIterator]()
+  const first = await it.next()
+  assert.equal(first.value.type, 'baseline')
+  // Dispose the carrier (simulating HMR teardown while browser stream stays open)
+  hostLife.abort(new Error('HMR_TEARDOWN'))
+  const nextP = it.next().catch(() => {})
+  await delay(250)
+  // Must NOT spin at 250/sec! At most 3 bounded retries in 250ms.
+  assert.ok(openCalls <= 4, `expected bounded backoff on disposed carrier (<=4 calls), got ${openCalls}`)
+  streamLife.abort()
+  await Promise.allSettled([it.return(), nextP])
+})
+
+test('LOAD155: publishBootstrap preserves non-ASCII UTF-8 bytes in immutable auth adapter across repeats', async () => {
+  const { createHash } = await import('node:crypto')
+  const storeMod = await import('../packages/mobile-bootstrap-rc1/src/bootstrap-store.cjs')
+  const store = storeMod.default ?? storeMod
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-boot-utf8-'))
+  const adapterSource = '// 变更追溯：UTF-8 中文校验与幂等发布测试\nmodule.exports = { ok: true }\n'
+  const expectedSha = createHash('sha256').update(Buffer.from(adapterSource, 'utf8')).digest('hex')
+  try {
+    const d1 = store.publishBootstrap(59421, 'http://127.0.0.1:59421/?token=tok1', tmpHome, adapterSource, 'desktop')
+    const adapterFile = path.join(tmpHome, '.dsh-mobile', `read-bootstrap-auth-${expectedSha}.cjs`)
+    assert.equal(fs.readFileSync(adapterFile, 'utf8'), adapterSource)
+    // Second publish with identical non-ASCII adapter must pass skipIfSameSha without throwing BOOTSTRAP_INVALID_ADAPTER
+    const d2 = store.publishBootstrap(59422, 'http://127.0.0.1:59422/?token=tok2', tmpHome, adapterSource, 'desktop')
+    assert.equal(fs.readFileSync(adapterFile, 'utf8'), adapterSource)
+    d1()
+    d2()
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
+})

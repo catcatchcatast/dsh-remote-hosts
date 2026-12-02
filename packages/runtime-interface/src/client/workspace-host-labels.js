@@ -13,15 +13,35 @@ function hostRowSelector(kind, hostId) {
 export const workspaceHostSelector = hostId => hostRowSelector('workspace', hostId)
 export const sessionHostSelector = hostId => hostRowSelector('session', hostId)
 
-/** 官方复合工作区身份只在接口叶解释；原生本地ID和未知形状不触发库存读取。 */
+const validRemoteTokens = new Set()
+const invalidRemoteTokens = new Set()
+
+/** 官方复合工作区身份只在接口叶解释；按 hostToken 缓存校验，避免重复 atob/btoa。 */
 export function hasRemoteIdentity(id) {
   if (typeof id !== 'string' || !id.startsWith('rh1.') || id.startsWith(localPrefix)) return false
-  const parts = id.split('.')
-  if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(parts[2])) return false
+  const secondDot = id.indexOf('.', 4)
+  if (secondDot <= 4 || secondDot >= id.length - 1 || id.indexOf('.', secondDot + 1) !== -1) return false
+  const hostToken = id.slice(4, secondDot)
+  const rawToken = id.slice(secondDot + 1)
+  if (!/^[A-Za-z0-9_-]+$/.test(rawToken)) return false
+  if (validRemoteTokens.has(hostToken)) return true
+  if (invalidRemoteTokens.has(hostToken)) return false
   try {
-    const hostId = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))
-    return encodeHost(hostId) === parts[1]
-  } catch { return false }
+    const hostId = atob(hostToken.replace(/-/g, '+').replace(/_/g, '/'))
+    const ok = encodeHost(hostId) === hostToken
+    if (ok) {
+      if (validRemoteTokens.size > 256) validRemoteTokens.clear()
+      validRemoteTokens.add(hostToken)
+    } else {
+      if (invalidRemoteTokens.size > 256) invalidRemoteTokens.clear()
+      invalidRemoteTokens.add(hostToken)
+    }
+    return ok
+  } catch {
+    if (invalidRemoteTokens.size > 256) invalidRemoteTokens.clear()
+    invalidRemoteTokens.add(hostToken)
+    return false
+  }
 }
 function hasRemoteMember(getId) {
   let previous, found = false
@@ -85,8 +105,10 @@ export function createWorkspaceHostLabels(initialHosts) {
       const sessions = environment.sessions
       const workspaceHasRemote = hasRemoteMember(item => item?.workspaceId)
       const sessionHasRemote = hasRemoteMember(id => id)
-      const eligible = () => !stopped && document?.visibilityState === 'visible' && statusViews === 0 && pendingStatus === 0 &&
+      const pushEligible = () => !stopped && document?.visibilityState === 'visible'
+      const pollEligible = () => !stopped && document?.visibilityState === 'visible' && statusViews === 0 && pendingStatus === 0 &&
         (workspaceHasRemote(workspaces.getSnapshot()?.items) || sessionHasRemote(sessions?.getSnapshot()?.ids))
+      const eligible = () => pushSubscribe ? pushEligible() : pollEligible()
       const clearTimer = () => { if (timer !== undefined) { cancel(timer); timer = undefined } }
       const applyHostList = hosts => {
         const seen = new Set()
@@ -100,49 +122,53 @@ export function createWorkspaceHostLabels(initialHosts) {
         return true
       }
       async function refresh() {
-        if (!eligible() || pending || unsubPush) return
+        if (!pollEligible() || pending || unsubPush) return
         const request = { controller: new AbortController(), epoch }
         pending = request
         try {
           const response = await read('/api/browser-host-hub-rc1/host-inventory', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: request.controller.signal })
           if (!response.ok) throw new Error('HOST_INVENTORY_UNAVAILABLE')
           const value = await response.json()
-          if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) {
+          if (!request.controller.signal.aborted && request.epoch === epoch && pollEligible()) {
             if (!applyHostList(value?.hosts)) throw new Error('HOST_INVENTORY_INVALID')
           }
         } catch {
-          if (!request.controller.signal.aborted && request.epoch === epoch && eligible()) observe(roster.map(host => ({ ...host, state: 'unknown' })))
+          if (!request.controller.signal.aborted && request.epoch === epoch && pollEligible()) observe(roster.map(host => ({ ...host, state: 'unknown' })))
         } finally {
           if (pending === request) pending = undefined
-          if (eligible() && !unsubPush) {
+          if (pollEligible() && !unsubPush) {
             if (request.controller.signal.aborted) void refresh()
             else timer = later(() => { timer = undefined; void refresh() }, fallbackIntervalMs)
           }
         }
       }
       function sync() {
-        if (!eligible()) {
-          epoch++
-          clearTimer()
-          pending?.controller.abort()
-          if (unsubPush) { try { unsubPush() } catch {} unsubPush = undefined }
-          return
-        }
         if (pushSubscribe) {
+          if (!pushEligible()) {
+            if (unsubPush) { try { unsubPush() } catch {} unsubPush = undefined }
+            return
+          }
           if (!unsubPush) {
             clearTimer()
             unsubPush = pushSubscribe(hosts => {
-              if (!stopped && eligible()) applyHostList(hosts)
+              if (!stopped && pushEligible()) applyHostList(hosts)
             })
           }
+          return
+        }
+        if (!pollEligible()) {
+          epoch++
+          clearTimer()
+          pending?.controller.abort()
           return
         }
         if (!pending && timer === undefined) void refresh()
       }
       const owner = { sync }
       inventory = owner
-      const stopWorkspaces = workspaces.subscribe(sync)
-      const stopSessions = sessions?.subscribe(sync)
+      // When WS push is available, avoid subscribing to high-frequency sessions.list (3,275+ IDs).
+      const stopWorkspaces = pushSubscribe ? () => {} : workspaces.subscribe(sync)
+      const stopSessions = pushSubscribe ? undefined : sessions?.subscribe(sync)
       document?.addEventListener('visibilitychange', sync)
       sync()
       return () => {

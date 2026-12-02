@@ -160,6 +160,8 @@ export function patchExcelWorkerSource(source) {
 }
 
 const COMPAT_MARKER = Symbol.for('dsh-remote-hosts.excel-format-compat')
+let lastExcelSource
+let lastExcelPatched
 
 /**
  * Install a disposable `Blob` Proxy shim so the official `dsh-excel` Worker script
@@ -176,17 +178,22 @@ export function installExcelFormatCompat(ctx, hostGlobal = globalThis) {
     },
     construct(target, argList, newTarget) {
       const effectiveTarget = newTarget === ExcelCompatBlob ? target : newTarget
-      const parts = argList[0]
       const options = argList[1]
-      if (
-        options && typeof options === 'object' &&
-        /^text\/javascript\b/i.test(String(options.type || '')) &&
-        Array.isArray(parts) && parts.length === 1 &&
-        typeof parts[0] === 'string' &&
-        parts[0].length > 50000 &&
-        parts[0].includes('unsupported format |')
-      ) {
-        return Reflect.construct(target, [[patchExcelWorkerSource(parts[0])], options], effectiveTarget)
+      const type = options && typeof options === 'object' ? options.type : undefined
+      if (typeof type === 'string' && type.length >= 15 && (type.charCodeAt(0) === 116 || type.charCodeAt(0) === 84)) {
+        const parts = argList[0]
+        if (
+          /^text\/javascript\b/i.test(type) &&
+          Array.isArray(parts) && parts.length === 1 &&
+          typeof parts[0] === 'string' &&
+          parts[0].length > 50000 &&
+          parts[0].includes('unsupported format |')
+        ) {
+          const patched = parts[0] === lastExcelSource
+            ? lastExcelPatched
+            : (lastExcelSource = parts[0], lastExcelPatched = patchExcelWorkerSource(parts[0]))
+          return Reflect.construct(target, [[patched], options], effectiveTarget)
+        }
       }
       return Reflect.construct(target, argList, effectiveTarget)
     },
