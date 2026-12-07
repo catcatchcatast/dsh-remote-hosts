@@ -4,19 +4,18 @@ import { isWindowsDesktopHost } from '../packages/runtime-interface/src/desktop-
 import { publicHost } from '../packages/remote-hosts-settings-rc1/src/public.js'
 import { createRemoteHostControl } from '../packages/rc1-host-carriers/src/index.js'
 
-test('show Desktop restart for a connected Desktop and keep Web launch semantics', () => {
-  const target = { kind: 'remote', runtime: 'desktop', state: 'connected', launch: 'none' }
+test('show gateway restart for any connected remote host and check Windows desktop identity', () => {
+  const target = { kind: 'remote', transport: 'gateway', gatewayUrl: 'https://home.ts.net:58942', state: 'connected', enabled: true }
   assert.equal(publicHost(target).restartAvailable, true)
   assert.equal(publicHost({ ...target, state: 'offline' }).restartAvailable, false)
-  assert.equal(publicHost({ ...target, runtime: undefined }).restartAvailable, false)
-  assert.equal(publicHost({ ...target, runtime: undefined, launch: 'systemd-user' }).restartAvailable, true)
+  assert.equal(publicHost({ ...target, enabled: false }).restartAvailable, false)
   const host = { platform: 'win32', send() {}, execPath: 'C:/DSH/DeepSeek Harness.exe', argv: ['app', 'C:/DSH/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js'] }
   assert(isWindowsDesktopHost(host))
   assert(!isWindowsDesktopHost({ ...host, argv: ['app', 'web.js'] }))
 })
 
-test('forward one local-only restart on the selected Desktop transport', async () => {
-  const target = { id: 'desktop', alias: 'desktop', configFile: 'ssh-config', localPort: 3100, remotePort: 3200, runtime: 'desktop' }
+test('forward one local-only restart over the gateway transport', async () => {
+  const target = { id: 'desktop', label: 'Desktop', transport: 'gateway', gatewayUrl: 'https://desktop.ts.net:58942', tokenFile: '/tmp/peer.token', runtime: 'desktop' }
   const perHost = new Map()
   const lifetime = new AbortController()
   const control = createRemoteHostControl({ seedTargets: [target], perHost, runtimeInterface: {}, lifetime: lifetime.signal })

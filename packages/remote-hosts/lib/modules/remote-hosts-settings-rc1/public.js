@@ -2,14 +2,26 @@
 const CONNECTION_PREFIX = 'HOST_CONNECTION_FAILED_'
 const PUBLIC_CODES = new Set([
   'HOST_ID_INVALID',
-  'HOST_ALIAS_INVALID',
+  'HOST_TRANSPORT_INVALID',
+  'HOST_GATEWAY_URL_INVALID',
+  'HOST_TOKEN_FILE_REQUIRED',
   'HOST_PORT_INVALID',
-  'HOST_LAUNCH_INVALID',
   'HOST_RUNTIME_INVALID',
   'DUPLICATE_HOST_TARGET',
   'HOST_NOT_FOUND',
   'HOST_LOCAL_READONLY',
   'HOST_RESTART_PARAMS_INVALID',
+  'PAIRING_URI_INVALID',
+  'PAIRING_CODE_INVALID',
+  'PAIRING_NODE_FORBIDDEN',
+  'PAIRING_RATE_LIMITED',
+  'PAIRING_UNREACHABLE',
+  'PAIRING_SCOPE_INVALID',
+  'GATEWAY_PORT_INVALID',
+  'GATEWAY_HOST_INVALID',
+  'GATEWAY_PORT_OCCUPIED',
+  'GATEWAY_LISTEN_FAILED',
+  'GATEWAY_UNAVAILABLE',
   'LOCAL_RESTART_UNAVAILABLE',
   'LOCAL_RESTART_DESCRIPTOR_INVALID',
   'LOCAL_RESTART_DESCRIPTOR_FIELDS',
@@ -26,15 +38,9 @@ const PUBLIC_CODES = new Set([
   'MANAGED_RUNTIME_BUSY',
   'RESTART_UNSUPPORTED',
   'RESTART_FAILED',
-  'SSH_HELPER_UNAVAILABLE',
-  'SSH_ALIAS_UNAVAILABLE',
-  'FORWARD',
   'BOOTSTRAP_READ',
-  'BOOTSTRAP_VALIDATE',
   'AUTHENTICATION',
-  `${CONNECTION_PREFIX}FORWARD`,
   `${CONNECTION_PREFIX}BOOTSTRAP_READ`,
-  `${CONNECTION_PREFIX}BOOTSTRAP_VALIDATE`,
   `${CONNECTION_PREFIX}AUTHENTICATION`,
 ])
 
@@ -43,7 +49,7 @@ export function publicErrorCode(error) {
   if (PUBLIC_CODES.has(message)) return message
   if (message.startsWith(CONNECTION_PREFIX)) {
     const stage = message.slice(CONNECTION_PREFIX.length)
-    if (stage === 'FORWARD' || stage === 'BOOTSTRAP_READ' || stage === 'BOOTSTRAP_VALIDATE' || stage === 'AUTHENTICATION') {
+    if (stage === 'BOOTSTRAP_READ' || stage === 'AUTHENTICATION') {
       return message
     }
   }
@@ -69,15 +75,15 @@ export function publicHost(record) {
     id: record.id,
     kind: 'remote',
     label: record.label,
-    alias: record.alias,
+    transport: 'gateway',
+    ...(typeof record.gatewayUrl === 'string' && record.gatewayUrl ? { gatewayUrl: record.gatewayUrl } : {}),
+    ...(typeof record.connectIp === 'string' && record.connectIp ? { connectIp: record.connectIp } : {}),
     state: record.enabled === false ? 'disabled' : (record.state ?? 'offline'),
     lastError: record.lastError ?? null,
-    localPort: record.localPort,
-    remotePort: record.remotePort,
-    ...(record.runtime === undefined ? {} : { runtime: record.runtime }),
-    launch: record.launch === 'systemd-user' ? 'systemd-user' : 'none',
+    remotePort: record.remotePort ?? null,
+    ...(record.runtime === 'desktop' ? { runtime: 'desktop' } : {}),
     enabled: record.enabled !== false,
-    restartAvailable: record.runtime === 'desktop' ? record.state === 'connected' : record.launch === 'systemd-user',
+    restartAvailable: record.enabled !== false && record.state === 'connected',
     helperReadable: record.helperReadable === true,
   }
 }

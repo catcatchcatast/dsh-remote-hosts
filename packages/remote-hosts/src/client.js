@@ -46,7 +46,7 @@ export function apply(ctx) {
   ctx.inject(['workspaces', 'sessions'], scope => { scope.effect(() => labels.watchInventory(scope.get('workspaces').list, { sessions: scope.get('sessions').list }), 'remote-hosts: visible workspace Host inventory') })
   ctx.inject(settings.inject, scope => { scope.plugin(settings) })
   // CHG-20261125-095408-sidebar-hit-3a74d1f6：使用官方会话目录快照。
-  ctx.inject(['slots', 'locale', 'sessions'], scope => { installWorkspaceHostLabels(scope, labels) })
+  ctx.inject(['slots', 'locale', 'sessions', 'workspaces'], scope => { installWorkspaceHostLabels(scope, labels) })
   // CHG-20261201-190300-stream-stall-recovery-8a3f91c2：零热路径开销的流停滞自愈与运行态兜底。
   ctx.inject(['sessions'], scope => { installStreamStallRecovery(scope) })
 }

@@ -151,9 +151,22 @@ export function createSidebarViews() {
 
 		function compositeHostId(value) {
 			if (typeof value !== "string") return undefined;
-			const parts = value.split(".");
-			if (parts.length !== 3 || parts[0] !== "rh1") return undefined;
-			return decodeBase64Url(parts[1]);
+			if (value.startsWith("rh1.")) {
+				const parts = value.split(".");
+				if (parts.length !== 3) return undefined;
+				return decodeBase64Url(parts[1]);
+			}
+			const dunder = value.indexOf("__");
+			if (dunder > 0 && dunder < value.length - 2 && value.indexOf("__", dunder + 2) === -1) {
+				const host = value.slice(dunder + 2);
+				if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(host) && !host.includes("__")) return host;
+			}
+			const at = value.indexOf("@");
+			if (at > 0 && at < value.length - 1 && value.indexOf("@", at + 1) === -1) {
+				const host = value.slice(at + 1);
+				if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(host)) return host;
+			}
+			return undefined;
 		}
 
 		function normalizeHostInventory(payload) {

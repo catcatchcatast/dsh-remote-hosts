@@ -1,8 +1,10 @@
 // Public change history: docs/PUBLIC-CHANGES.md
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { gzip as zlibGzip } from 'node:zlib'
 import { InteractionView } from './interaction-view.js'
 import { createDirectoryCache } from './directory-cache.js'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -15,6 +17,7 @@ import { FilePreviewCache } from './file-preview-cache.js'
 import { FILE_PREVIEW_PATH, createFilePreviewHandler } from './file-preview.js'
 import { readBootstrapHostInventory, readInventory, registerHostInventory } from './host-selector.js'
 import { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
+import { createStandardGateway, createStandardGatewayController, registerStandardGateway, resolveStandardGatewayConfig, DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, OFFICIAL_REMOTE_MUX_PATH, tagWorkspaceFrame } from './standard-gateway.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { CURRENT_RUNTIME_VERSION, LEGACY_RUNTIME_VERSION, canonicalToBrowserWire, createBrowserStreamEncoder, normalizeRuntimeVersion, upstreamToCanonicalWire, wrapHostCarrier, classifyStreamFailure, markStreamFailure, sanitizeStreamFailure, streamFailureDiagnosticCode } from 'dsh-runtime-interface'
 import { WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from 'dsh-runtime-interface'
@@ -22,6 +25,7 @@ import { canonicalControlFrames, isWeb022RuntimeVersion, scopeProjection, scopeJ
 import { decodeBrowserRequest, encodeBrowserResponse, browserStreamFailureCodecSource, browserColdRestoreReaderSource } from 'dsh-runtime-interface/browser'
 
 export { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
+export { createStandardGateway, createStandardGatewayController, registerStandardGateway, resolveStandardGatewayConfig, DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, OFFICIAL_REMOTE_MUX_PATH, tagWorkspaceFrame } from './standard-gateway.js'
 
 const COLD_DIRECTORY_PHASE = Symbol('cold directory response phase')
 const coldDirectoryHeaders = result => result?.[COLD_DIRECTORY_PHASE] ? { 'X-DSH-Cold-Directory': result[COLD_DIRECTORY_PHASE] } : {}
@@ -32,6 +36,27 @@ const DEFAULT_RETRY_DELAY_MS = 25
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000
 const DEFAULT_INITIAL_BASELINE_TIMEOUT_MS = 100
 const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
+const DEFAULT_CONTROL_COALESCE_MS = 350
+const DEFAULT_ACTIVITY_COALESCE_MS = 1_500
+const MAX_ACTIVITY_TRACKED_SESSIONS = 4096
+const COALESCIBLE_CONTROL_PROJECTION_KEYS = new Set([
+  'sessionStats',
+  'tokenUsage',
+  'contextPressure',
+  'contextBreakdown',
+  'turnOutline',
+  'subagentCatalog',
+  'subagentTiming',
+  'sessionListMetadata',
+])
+
+function isCoalescibleControlProjection(frame) {
+  if (!frame || frame.type !== 'projection' || typeof frame.sessionId !== 'string') return false
+  if (Array.isArray(frame.changes)) {
+    return frame.changes.length > 0 && frame.changes.every(change => change && COALESCIBLE_CONTROL_PROJECTION_KEYS.has(change.key))
+  }
+  return typeof frame.key === 'string' && COALESCIBLE_CONTROL_PROJECTION_KEYS.has(frame.key)
+}
 
 export const BROWSER_BOOTSTRAP_PATH = '/__dsh/browser-host-hub-rc1-bootstrap.js'
 /** Independent server-side BFF prefix; the browser still addresses official `/api`. */
@@ -325,6 +350,7 @@ export class SessionFollowBootstrapError extends BrowserHostHubError {
 
 const HOST_PREFIX_CACHE = new Map()
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
+const COMPOSITE_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
 function hostCompositePrefix(hostId) {
   let prefix = HOST_PREFIX_CACHE.get(hostId)
@@ -336,37 +362,83 @@ function hostCompositePrefix(hostId) {
   return prefix
 }
 
-/** Built-in copy of the strict rh1 codec using native Buffer base64url; runtime-host-hub-rc1 may be injected instead. */
+function encodeLegacyRh1(hostId, rawId) {
+  return hostCompositePrefix(hostId) + Buffer.from(rawId, 'utf8').toString('base64url')
+}
+
+function isPlainRawId(rawId) {
+  return typeof rawId === 'string' && rawId.length > 0 && !rawId.includes('__') && !rawId.includes('@') && !rawId.includes('\0') && !rawId.includes('[') && !rawId.includes('"') && !rawId.startsWith('rh1.')
+}
+
+function isPlainHostId(hostId) {
+  return COMPOSITE_HOST_RE.test(hostId) && !hostId.includes('__')
+}
+
+/**
+ * Readable, plugin-compatible multi-host identity codec:
+ * - Local plain official IDs stay pure official IDs (`<rawId>`) for full plugin compatibility.
+ * - Remote plain official IDs use `<rawId>__<hostId>` (human-readable, zero decoding, and passes
+ *   strict `/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/` plugin validators like dsh-rerun-turn / dsh-edit-turn).
+ * - Non-plain / synthetic payloads (e.g. JSON arrays, IDs containing `__`/`@`) fall back to canonical `rh1.`.
+ */
 export function encodeCompositeId(hostId, rawId) {
   assertString(hostId, 'hostId')
   assertString(rawId, 'rawId')
-  return hostCompositePrefix(hostId) + Buffer.from(rawId, 'utf8').toString('base64url')
+  if (isPlainHostId(hostId) && isPlainRawId(rawId)) {
+    return hostId === 'local' ? rawId : `${rawId}__${hostId}`
+  }
+  return encodeLegacyRh1(hostId, rawId)
 }
 
 export function decodeCompositeId(value) {
   assertString(value, 'compositeId')
-  if (!value.startsWith('rh1.')) throw new TypeError('invalid rh1 composite id')
-  const secondDot = value.indexOf('.', 4)
-  if (secondDot <= 4 || secondDot >= value.length - 1 || value.indexOf('.', secondDot + 1) !== -1) {
-    throw new TypeError('invalid rh1 composite id')
+  if (value.startsWith('rh1.')) {
+    const secondDot = value.indexOf('.', 4)
+    if (secondDot <= 4 || secondDot >= value.length - 1 || value.indexOf('.', secondDot + 1) !== -1) {
+      throw new TypeError('invalid rh1 composite id')
+    }
+    const hostSeg = value.slice(4, secondDot)
+    const rawSeg = value.slice(secondDot + 1)
+    if (!BASE64URL_RE.test(hostSeg) || !BASE64URL_RE.test(rawSeg)) throw new TypeError('invalid rh1 composite id')
+    const hostId = Buffer.from(hostSeg, 'base64url').toString('utf8')
+    const rawId = Buffer.from(rawSeg, 'base64url').toString('utf8')
+    if (!hostId || !rawId || encodeLegacyRh1(hostId, rawId) !== value) throw new TypeError('non-canonical rh1 composite id')
+    return { hostId, rawId }
   }
-  const hostSeg = value.slice(4, secondDot)
-  const rawSeg = value.slice(secondDot + 1)
-  if (!BASE64URL_RE.test(hostSeg) || !BASE64URL_RE.test(rawSeg)) throw new TypeError('invalid rh1 composite id')
-  const hostId = Buffer.from(hostSeg, 'base64url').toString('utf8')
-  const rawId = Buffer.from(rawSeg, 'base64url').toString('utf8')
-  if (!hostId || !rawId || encodeCompositeId(hostId, rawId) !== value) throw new TypeError('non-canonical rh1 composite id')
-  return { hostId, rawId }
+  const dunder = value.indexOf('__')
+  if (dunder > 0 && dunder < value.length - 2 && value.indexOf('__', dunder + 2) === -1) {
+    const rawId = value.slice(0, dunder)
+    const hostId = value.slice(dunder + 2)
+    if (!rawId.includes('\0') && !rawId.startsWith('rh1.') && isPlainHostId(hostId)) {
+      return { hostId, rawId }
+    }
+  }
+  const at = value.indexOf('@')
+  if (at > 0 && at < value.length - 1 && value.indexOf('@', at + 1) === -1) {
+    const rawId = value.slice(0, at)
+    const hostId = value.slice(at + 1)
+    if (!rawId.includes('\0') && !rawId.startsWith('rh1.') && COMPOSITE_HOST_RE.test(hostId)) {
+      return { hostId, rawId }
+    }
+  }
+  throw new TypeError('invalid composite id')
 }
 
 export function isCompositeId(value) {
-  if (typeof value !== 'string' || !value.startsWith('rh1.')) return false
+  if (typeof value !== 'string' || (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@'))) return false
   try {
     decodeCompositeId(value)
     return true
   } catch {
     return false
   }
+}
+
+export function resolveSessionHostIdentity(value) {
+  assertString(value, 'sessionId')
+  if (value.startsWith('rh1.') || value.includes('__') || value.includes('@')) return decodeCompositeId(value)
+  if (value.includes('\0')) throw new TypeError('invalid session id')
+  return { hostId: 'local', rawId: value }
 }
 
 function normalizeCodec(codec) {
@@ -423,19 +495,40 @@ function wait(ms, signal) {
   })
 }
 
-// 终态不轮询；用户的既有重连操作释放旧Host生命周期后，原读泵才继续。
-async function waitForHostReplacement(entry, signal) {
-  const hostSignal = entry?.carrier.signal
-  if (!hostSignal || signal.aborted) return false
-  if (!hostSignal.aborted) await new Promise(resolve => {
+// 终态不轮询；用户的既有重连操作释放旧Host生命周期，或该Host从离线恢复为 connected 时，原读泵才继续。
+async function waitForHostReplacement(entry, signal, { wasDisconnected = false } = {}) {
+  const carrier = entry?.carrier
+  const hostSignal = carrier?.signal
+  const readState = typeof carrier?.getState === 'function' ? () => carrier.getState() : null
+  const subscribeState = typeof carrier?.onStateChange === 'function' ? listener => carrier.onStateChange(listener) : null
+  if ((!hostSignal && !subscribeState) || signal.aborted) return false
+  if (hostSignal?.aborted) return !signal.aborted
+  if (wasDisconnected && readState?.() === 'connected') return !signal.aborted
+  let sawDisconnected = wasDisconnected || (readState ? readState() !== 'connected' : false)
+  await new Promise(resolve => {
+    let settled = false
+    let stopState = null
     const done = () => {
-      hostSignal.removeEventListener('abort', done)
+      if (settled) return
+      settled = true
+      hostSignal?.removeEventListener('abort', done)
       signal.removeEventListener('abort', done)
+      try { stopState?.() } catch { /* state observer cleanup must not affect lifecycle */ }
+      stopState = null
       resolve()
     }
-    hostSignal.addEventListener('abort', done, { once: true })
+    hostSignal?.addEventListener('abort', done, { once: true })
     signal.addEventListener('abort', done, { once: true })
-    if (hostSignal.aborted || signal.aborted) done()
+    if (subscribeState) {
+      stopState = subscribeState(phase => {
+        if (phase === 'connected') {
+          if (sawDisconnected) done()
+        } else {
+          sawDisconnected = true
+        }
+      })
+    }
+    if (hostSignal?.aborted || signal.aborted || (sawDisconnected && readState?.() === 'connected')) done()
   })
   return !signal.aborted
 }
@@ -511,8 +604,8 @@ function addReference(references, value, path) {
 }
 
 function compositeValue(value, codec) {
-  if (typeof value !== 'string' || !value.startsWith('rh1.')) return false
-  if (!codec.isCompositeId(value)) throw new TypeError('invalid rh1 composite id')
+  if (typeof value !== 'string' || (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@'))) return false
+  if (!codec.isCompositeId(value)) throw new TypeError('invalid composite id')
   return true
 }
 
@@ -546,14 +639,18 @@ function identityReferences(endpoint, payload) {
   return references
 }
 
-function identityHostIds(endpoint, payload, codec) {
+function identityHostInfo(endpoint, payload, codec) {
   const hosts = new Set()
+  let hasBareIdentity = false
   for (const reference of identityReferences(endpoint, payload)) {
-    if (!compositeValue(reference.value, codec)) continue
+    if (!compositeValue(reference.value, codec)) {
+      hasBareIdentity = true
+      continue
+    }
     const decoded = codec.decodeCompositeId(reference.value)
     hosts.add(decoded.hostId)
   }
-  return hosts
+  return { hosts, hasBareIdentity }
 }
 
 function rawIdentity(codec, hostId, value) {
@@ -722,7 +819,7 @@ function mapSessionEvent(raw, hostId, codec) {
 
 function rawSessionIdentity(value, hostId, codec) {
   if (typeof value !== 'string') return undefined
-  if (!value.startsWith('rh1.')) return value
+  if (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@')) return value
   try {
     const decoded = codec.decodeCompositeId(value)
     return decoded.hostId === hostId ? decoded.rawId : undefined
@@ -1068,6 +1165,26 @@ function errorStatus(error) {
   return 502
 }
 
+const gzipAsync = promisify(zlibGzip)
+const DEFAULT_GZIP_MIN_BYTES = 1024
+
+function acceptsGzip(request) {
+  const header = requestHeader(request, 'accept-encoding')
+  if (typeof header !== 'string' || !header) return false
+  for (const part of header.split(',')) {
+    const [rawEnc, ...params] = part.split(';')
+    const enc = rawEnc.trim().toLowerCase()
+    if (enc !== 'gzip' && enc !== 'x-gzip') continue
+    let q = 1
+    for (const p of params) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(p.trim())
+      if (m) q = Number(m[1])
+    }
+    if (Number.isFinite(q) && q > 0) return true
+  }
+  return false
+}
+
 function jsonBytes(value) {
   const text = JSON.stringify(value)
   const bytes = new TextEncoder().encode(text)
@@ -1130,8 +1247,16 @@ export async function handleBffRequest(ctx, hub, endpoint, request, response, op
     if (!isRecord(result) || typeof result.ok !== 'boolean') throw new TypeError('Hub returned an invalid RPC result')
     const envelope = encodeBrowserResponse(message.rpcId, result)
     const text = JSON.stringify(envelope)
-    if (Number.isFinite(options.maxResponseBytes) && Buffer.byteLength(text, 'utf8') > maxResponseBytes) throw new BrowserHostHubError('browser-host-hub-rc1/response-too-large', 'RPC response exceeds the configured limit', { maxResponseBytes })
-    writeResponse(response, 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...coldDirectoryHeaders(result) }, text)
+    const rawBytes = Buffer.byteLength(text, 'utf8')
+    if (Number.isFinite(options.maxResponseBytes) && rawBytes > maxResponseBytes) throw new BrowserHostHubError('browser-host-hub-rc1/response-too-large', 'RPC response exceeds the configured limit', { maxResponseBytes })
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...coldDirectoryHeaders(result) }
+    if (rawBytes >= DEFAULT_GZIP_MIN_BYTES && acceptsGzip(request)) {
+      const compressed = await gzipAsync(Buffer.from(text, 'utf8'), { level: 6 })
+      if (lifetime.signal.aborted || response.writableEnded) return
+      writeResponse(response, 200, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Content-Length': String(compressed.byteLength) }, compressed)
+    } else {
+      writeResponse(response, 200, headers, text)
+    }
     headersWritten = true
   } catch (error) {
     if (headersWritten || responseHeadersSent(response)) {
@@ -1767,6 +1892,8 @@ export class BrowserHostHub {
   #directoryCache
   #directoryCacheTtlMs = 0
   #prewarmLifetime
+  #controlCoalesceMs = DEFAULT_CONTROL_COALESCE_MS
+  #activityCoalesceMs = DEFAULT_ACTIVITY_COALESCE_MS
 
   filePreviewCache() { return this.#filePreviewCache ??= new FilePreviewCache() }
   closeFilePreviews() { this.#filePreviewCache?.close() }
@@ -1811,6 +1938,8 @@ export class BrowserHostHub {
     this.#initialBaselineTimeoutMs = Math.max(0, Number.isFinite(options.initialBaselineTimeoutMs) ? options.initialBaselineTimeoutMs : DEFAULT_INITIAL_BASELINE_TIMEOUT_MS)
     this.#aggregateHostTimeoutMs = Math.max(1, Number.isFinite(options.aggregateHostTimeoutMs) ? options.aggregateHostTimeoutMs : DEFAULT_AGGREGATE_HOST_TIMEOUT_MS)
     this.#sessionListRefreshTimeoutMs = Math.max(this.#aggregateHostTimeoutMs, Number.isFinite(options.sessionListRefreshTimeoutMs) ? options.sessionListRefreshTimeoutMs : DEFAULT_SESSION_LIST_REFRESH_TIMEOUT_MS)
+    this.#controlCoalesceMs = Math.max(0, Number.isFinite(options.controlCoalesceMs) ? options.controlCoalesceMs : DEFAULT_CONTROL_COALESCE_MS)
+    this.#activityCoalesceMs = Math.max(0, Number.isFinite(options.activityCoalesceMs) ? options.activityCoalesceMs : DEFAULT_ACTIVITY_COALESCE_MS)
     this.#directoryCacheTtlMs = Number.isFinite(options.directoryCacheTtlMs) ? options.directoryCacheTtlMs : 0
     this.#directoryCache = options.directoryCache === false
       ? undefined
@@ -1908,12 +2037,20 @@ export class BrowserHostHub {
   }
 
   #selectHost(endpoint, payload) {
-    const hostIds = identityHostIds(endpoint, payload, this.#codec)
-    if (hostIds.size > 1) throw new CrossHostIdentityError(endpoint, hostIds)
+    const { hosts, hasBareIdentity } = identityHostInfo(endpoint, payload, this.#codec)
+    const hasLocal = this.hostIds().includes('local')
+    if (hosts.size > 1) throw new CrossHostIdentityError(endpoint, hosts)
     // A browser-page selector is only a fallback for requests without a
     // resource identity. A single composite resource must route to its Host,
     // even when the bootstrap supplied the default local selector.
-    if (hostIds.size === 1) return [...hostIds][0]
+    if (hosts.size === 1) {
+      const target = [...hosts][0]
+      if (hasBareIdentity && target !== 'local' && hasLocal) {
+        throw new CrossHostIdentityError(endpoint, ['local', target])
+      }
+      return target
+    }
+    if (hasBareIdentity && hasLocal) return 'local'
     if (own(payload, HOST_SELECTOR)) {
       const selected = payload[HOST_SELECTOR]
       assertString(selected, `${HOST_SELECTOR}`)
@@ -1984,8 +2121,11 @@ export class BrowserHostHub {
     let targetOnly = false
     if (endpoint === 'session/list' && pageId && typeof payload?.__coldRestore?.sessionId === 'string') {
       try {
-        preferred = this.#codec.decodeCompositeId(payload.__coldRestore.sessionId)
-        if (!entries.some(entry => entry.hostId === preferred.hostId)) preferred = undefined
+        const sid = payload.__coldRestore.sessionId
+        preferred = this.#codec.isCompositeId(sid)
+          ? this.#codec.decodeCompositeId(sid)
+          : (entries.some(entry => entry.hostId === 'local') ? { hostId: 'local', rawId: sid } : undefined)
+        if (preferred && !entries.some(entry => entry.hostId === preferred.hostId)) preferred = undefined
       } catch { /* unknown identities keep the complete aggregate policy */ }
     }
     payload = { ...payload }
@@ -2561,6 +2701,66 @@ export class BrowserHostHub {
     const running = entries.map(entry => this.#pumpHost(entry.hostId, endpoint, payload, lifetime.signal, queue, mapper))
     let initial = false
     let deadline = Date.now() + this.#initialBaselineTimeoutMs
+    const coalesceControl = endpoint === 'session/control' && this.#controlCoalesceMs > 0
+    const batchedBrowserControl = isWeb022RuntimeVersion(this.#browserVersion)
+    const pendingControl = new Map()
+    let controlFlushTimer
+    const clearControlTimer = () => {
+      if (controlFlushTimer !== undefined) { clearTimeout(controlFlushTimer); controlFlushTimer = undefined }
+    }
+    const armControlFlush = () => {
+      if (controlFlushTimer !== undefined || outerSignal.aborted) return
+      controlFlushTimer = setTimeout(() => {
+        controlFlushTimer = undefined
+        if (!outerSignal.aborted) queue.push({ flushControl: true })
+      }, this.#controlCoalesceMs)
+      controlFlushTimer.unref?.()
+    }
+    const materializeControlEntry = (sessionId, entry) => {
+      if (batchedBrowserControl) {
+        const changes = [...entry.changes.entries()].map(([key, val]) => ({ key, val }))
+        if (changes.length === 0) return []
+        const encoded = this.#encodeBrowser({ type: 'projection', sessionId, seq: entry.seq, changes })
+        return encoded === undefined ? [] : [encoded]
+      }
+      const out = []
+      for (const [key, value] of entry.changes) {
+        const encoded = this.#encodeBrowser({ type: 'projection', sessionId, key, value, seq: entry.seq })
+        if (encoded !== undefined) out.push(encoded)
+      }
+      return out
+    }
+    const drainControlSession = sessionId => {
+      if (typeof sessionId !== 'string' || !pendingControl.has(sessionId)) return []
+      const entry = pendingControl.get(sessionId)
+      pendingControl.delete(sessionId)
+      if (pendingControl.size === 0) clearControlTimer()
+      return materializeControlEntry(sessionId, entry)
+    }
+    const dropControlHost = hostId => {
+      if (pendingControl.size === 0) return
+      for (const [sid, entry] of pendingControl) {
+        if (entry.hostId === hostId) pendingControl.delete(sid)
+      }
+      if (pendingControl.size === 0) clearControlTimer()
+    }
+    const enqueueCoalescedControl = (hostId, frame) => {
+      const sid = frame.sessionId
+      let entry = pendingControl.get(sid)
+      if (entry === undefined) {
+        entry = { hostId, seq: Number.isSafeInteger(frame.seq) ? frame.seq : 0, changes: new Map() }
+        pendingControl.set(sid, entry)
+      } else {
+        entry.hostId = hostId
+        if (Number.isSafeInteger(frame.seq) && frame.seq > entry.seq) entry.seq = frame.seq
+      }
+      if (Array.isArray(frame.changes)) {
+        for (const change of frame.changes) entry.changes.set(change.key, change.val)
+      } else {
+        entry.changes.set(frame.key, frame.value)
+      }
+      armControlFlush()
+    }
     try {
       while (!outerSignal.aborted) {
         let item
@@ -2580,10 +2780,21 @@ export class BrowserHostHub {
         } else item = await queue.next(outerSignal)
         if (outerSignal.aborted || item?.done) break
         const packet = item.value
+        if (packet?.flushControl) {
+          if (initial && pendingControl.size > 0) {
+            const entriesToFlush = [...pendingControl.entries()]
+            pendingControl.clear()
+            for (const [sid, entry] of entriesToFlush) {
+              for (const out of materializeControlEntry(sid, entry)) yield out
+            }
+          }
+          continue
+        }
         const frame = packet.frame
         if (endpoint === 'workspace/follow') this.#recordWorkspaceFrame(packet.hostId, frame)
         if (endpoint === 'session/control') this.#recordControlFrame(packet.hostId, frame)
         if (frame?.type === 'baseline') {
+          if (coalesceControl) dropControlHost(packet.hostId)
           const previous = baselineByHost.get(packet.hostId) ?? emptyValue()
           baselineByHost.set(packet.hostId, cloneMutableBaseline(endpoint, frame.value))
           baselineHosts.add(packet.hostId)
@@ -2592,7 +2803,7 @@ export class BrowserHostHub {
             yield this.#encodeBrowser({ type: 'baseline', value: mergeCurrent([...baselineByHost.values()]) })
           } else if (initial) {
             const combined = endpoint === 'workspace/follow' ? mergeCurrent([...baselineByHost.values()]) : undefined
-            const updates = replacementIncrements(endpoint, previous, frame.value, combined, isWeb022RuntimeVersion(this.#browserVersion))
+            const updates = replacementIncrements(endpoint, previous, frame.value, combined, batchedBrowserControl)
             if (updates === undefined) {
               // A fresh logical control stream alone keeps the SDK's old sequence
               // watermarks. Its event generation owns the native projection reset.
@@ -2618,7 +2829,12 @@ export class BrowserHostHub {
             } else if (endpoint === 'workspace/follow' && frame.type === 'pins') {
               const encoded = this.#encodeBrowser({ type: 'pins', pins: this.#combinedWorkspacePins() })
               if (encoded !== undefined) yield encoded
+            } else if (coalesceControl && isCoalescibleControlProjection(frame)) {
+              enqueueCoalescedControl(packet.hostId, frame)
             } else {
+              if (coalesceControl && typeof frame?.sessionId === 'string') {
+                for (const flushed of drainControlSession(frame.sessionId)) yield flushed
+              }
               const encoded = this.#encodeBrowser(frame)
               if (encoded !== undefined) yield encoded
             }
@@ -2629,6 +2845,8 @@ export class BrowserHostHub {
       terminalError = error
       throw error
     } finally {
+      clearControlTimer()
+      pendingControl.clear()
       this.#recordAggregateTerminal(endpoint, outerSignal, terminalError, initial ? 'live' : 'bootstrap', completed, startedAt)
       outerSignal.removeEventListener('abort', stop)
       lifetime.abort()
@@ -2766,12 +2984,56 @@ export class BrowserHostHub {
       this.#pumpInteractions(entry.hostId, lifetime.signal, queue, state),
     ])
     let ready = false
+    const coalesceActivity = this.#activityCoalesceMs > 0
+    const lastActivitySentAt = new Map()
+    const pendingActivity = new Map()
+    let activityFlushTimer
+    let activityFlushDueAt = Infinity
+    const clearActivityTimer = () => {
+      if (activityFlushTimer !== undefined) { clearTimeout(activityFlushTimer); activityFlushTimer = undefined }
+      activityFlushDueAt = Infinity
+    }
+    const scheduleActivityFlush = () => {
+      if (outerSignal.aborted || pendingActivity.size === 0) return
+      let earliest = Infinity
+      for (const entry of pendingActivity.values()) {
+        if (entry.dueAt < earliest) earliest = entry.dueAt
+      }
+      if (!Number.isFinite(earliest)) return
+      clearActivityTimer()
+      activityFlushDueAt = earliest
+      const delay = Math.max(1, earliest - Date.now())
+      activityFlushTimer = setTimeout(() => {
+        activityFlushTimer = undefined
+        activityFlushDueAt = Infinity
+        if (!outerSignal.aborted) queue.push({ flushActivity: true })
+      }, delay)
+      activityFlushTimer.unref?.()
+    }
+    const recordActivitySent = (sid, ts) => {
+      if (lastActivitySentAt.size >= MAX_ACTIVITY_TRACKED_SESSIONS) lastActivitySentAt.clear()
+      lastActivitySentAt.set(sid, ts)
+    }
     try {
       while (!outerSignal.aborted) {
         const item = await queue.next(outerSignal)
         if (item.done) break
         const packet = item.value
         if (packet?.resetConnection) { completed = true; return }
+        if (packet?.flushActivity) {
+          if (ready && pendingActivity.size > 0) {
+            const now = Date.now()
+            for (const [sid, entry] of [...pendingActivity.entries()]) {
+              if (entry.dueAt <= now) {
+                pendingActivity.delete(sid)
+                recordActivitySent(sid, now)
+                yield entry.frame
+              }
+            }
+            if (pendingActivity.size > 0) scheduleActivityFlush()
+          }
+          continue
+        }
         if (packet?.generation !== undefined) {
           const hostState = state.hostStates?.get(packet.hostId)
           const rawId = rawSessionIdentity(sessionIdFromEvent(packet.frame), packet.hostId, this.#codec)
@@ -2791,12 +3053,42 @@ export class BrowserHostHub {
           ready = true
           yield { type: 'ready', clientId, host: { home: this.#home() } }
         }
+        if (coalesceActivity && packet.frame.type === 'emit' && typeof packet.frame.args?.[0] === 'string') {
+          const sid = packet.frame.args[0]
+          if (packet.frame.event === 'api-session/activity') {
+            const now = Date.now()
+            const last = lastActivitySentAt.get(sid)
+            if (last === undefined || now - last >= this.#activityCoalesceMs) {
+              pendingActivity.delete(sid)
+              recordActivitySent(sid, now)
+              yield packet.frame
+            } else {
+              const prev = pendingActivity.get(sid)
+              const dueAt = prev ? prev.dueAt : last + this.#activityCoalesceMs
+              pendingActivity.set(sid, { frame: packet.frame, dueAt })
+              if (activityFlushTimer === undefined || dueAt < activityFlushDueAt) scheduleActivityFlush()
+            }
+            continue
+          }
+          if (packet.frame.event === 'api-session/removed') {
+            pendingActivity.delete(sid)
+            lastActivitySentAt.delete(sid)
+          } else if (packet.frame.event === 'api-session/status' && pendingActivity.has(sid)) {
+            const pending = pendingActivity.get(sid)
+            pendingActivity.delete(sid)
+            recordActivitySent(sid, Date.now())
+            yield pending.frame
+          }
+        }
         yield packet.frame
       }
     } catch (error) {
       terminalError = error
       throw error
     } finally {
+      clearActivityTimer()
+      pendingActivity.clear()
+      lastActivitySentAt.clear()
       this.#recordAggregateTerminal('$events', outerSignal, terminalError, ready ? 'live' : 'bootstrap', completed, startedAt)
       outerSignal.removeEventListener('abort', stop)
       lifetime.abort()
@@ -2918,6 +3210,7 @@ export class BrowserHostHub {
       let lastSeq
       let generationReady = false
       let recover = true
+      let wasDisconnected = false
       let entry
       try {
         entry = this.#entry(hostId)
@@ -2983,6 +3276,7 @@ export class BrowserHostHub {
         if (signal.aborted) break
         const failure = classifyStreamFailure(signal.reason?.streamFailure ? signal.reason : error, { stage: generationReady ? 'live' : 'bootstrap', ...signal.reason?.streamFailure ? {} : { signal } })
         recover = failure.recoverable
+        wasDisconnected = typeof entry?.carrier?.getState === 'function' && entry.carrier.getState() !== 'connected'
         this.#recordDiagnostic({ phase: failure.reason === 'aborted' ? 'stream_cancel' : 'stream_error', endpoint: '$events', hostId, ...failure, code: streamFailureDiagnosticCode(failure.reason), count, lastSeq, durationMs: Date.now() - startedAt })
         // Do not retry terminal errors or close another Host's global queue.
       } finally {
@@ -3006,7 +3300,7 @@ export class BrowserHostHub {
         }
         if (directoryRecovery) await directoryRecovery
       }
-      if (signal.aborted || (!recover && !await waitForHostReplacement(entry, signal))) break
+      if (signal.aborted || (!recover && !await waitForHostReplacement(entry, signal, { wasDisconnected }))) break
       if (entry?.carrier?.signal?.aborted) {
         if (!this.#perHost.has(hostId)) break
         if (this.#perHost.get(hostId) === entry) {
@@ -3186,6 +3480,45 @@ export function apply(ctx, options = {}) {
     directoryCacheFile: options.directoryCacheFile ?? join(homedir(), '.dsh', 'cache', 'remote-hosts-directory-v1.json'),
     directoryCacheTtlMs: options.directoryCacheTtlMs ?? 30_000,
   })
+  const standardGatewayUpload = createFileProxyHandler({
+    requestRejection: req => runtimeInterface.connection.requestRejection({ method: req.method, url: req.url, headers: { ...req.headers, host: `127.0.0.1:${ctx.webServer.port}` }, socket: req.socket }),
+    ownerRequestRejection: req => runtimeInterface.connection.ownerRequestRejection({ method: req.method, url: req.url, headers: { ...req.headers, host: `127.0.0.1:${ctx.webServer.port}` }, socket: req.socket }),
+  }, perHost, resolveSessionHostIdentity, '')
+  const localRuntime = runtimeInterface?.localRuntime
+  const linuxSystemdRestart = process.platform === 'linux'
+    ? () => {
+        const child = spawn('systemctl', ['--user', 'restart', 'dsh-web.service'], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+        child.unref?.()
+      }
+    : null
+  const standardGatewayControl = createStandardGatewayController(webRuntime, hub, {
+    standardGateway: options.standardGateway,
+    upstreamOrigin: options.upstreamOrigin,
+    perHost,
+    handleBffRequest,
+    allowlist: ALLOWLIST,
+    fileProxyHandler: standardGatewayUpload,
+    isCompositeId,
+    decodeCompositeId,
+    onRestartLocal: typeof localRuntime?.restart === 'function'
+      ? () => localRuntime.restart()
+      : linuxSystemdRestart,
+    isRestartAvailable: typeof localRuntime?.status === 'function'
+      ? () => localRuntime.status()?.available === true
+      : () => Boolean(linuxSystemdRestart),
+    bffOptions: options,
+    streamOptions: {
+      maxFrameBytes: options.maxFrameBytes ?? options.maxResponseBytes,
+      maxStreamQueuedBytes: options.maxStreamQueuedBytes,
+      maxSocketQueuedBytes: options.maxSocketQueuedBytes,
+    },
+  })
+  hub.standardGateway = standardGatewayControl
+  ctx.provide?.('standardGatewayControl', standardGatewayControl)
   const register = () => {
     const disposers = []
     try {
@@ -3197,11 +3530,11 @@ export function apply(ctx, options = {}) {
       disposers.push(() => hub.closeDirectoryCache())
       if (options.prewarmDirectory !== false) hub.prewarmDirectory()
       disposers.push(ctx.webServer.register({ kind: 'prefix', path: FILE_PREVIEW_PATH,
-        handler: createFilePreviewHandler(runtimeInterface.connection, perHost, decodeCompositeId, () => hub.filePreviewCache()) }))
+        handler: createFilePreviewHandler(runtimeInterface.connection, perHost, resolveSessionHostIdentity, () => hub.filePreviewCache()) }))
       // 存量例外：file-proxy.js 的 raw file carrier 调用受其专属安全边界保护；会话、历史和控制流不走该路径。
-      disposers.push(ctx.webServer.register({ kind: 'prefix', path: FILE_PROXY_PREFIX, handler: createFileProxyHandler(runtimeInterface.connection, perHost, decodeCompositeId) }))
+      disposers.push(ctx.webServer.register({ kind: 'prefix', path: FILE_PROXY_PREFIX, handler: createFileProxyHandler(runtimeInterface.connection, perHost, resolveSessionHostIdentity) }))
       // 原生 Worker 直接上传到 /api；只转发复合会话，本地及其它请求仍走官方处理器。
-      const upload = createFileProxyHandler(runtimeInterface.connection, perHost, decodeCompositeId, '')
+      const upload = createFileProxyHandler(runtimeInterface.connection, perHost, resolveSessionHostIdentity, '')
       disposers.push(ctx.on('connection/request', (request, response, next) => {
         const rawUrl = request?.url
         if (typeof rawUrl !== 'string' || !rawUrl.startsWith(NATIVE_FILE_UPLOAD_PATH)) return next()
@@ -3209,6 +3542,7 @@ export function apply(ctx, options = {}) {
         return url.pathname === NATIVE_FILE_UPLOAD_PATH && isCompositeId(url.searchParams.get('sessionId'))
           ? upload(request, response) : next()
       }))
+      disposers.push(() => { void standardGatewayControl.dispose() })
       if (options.injectBootstrap !== false) disposers.push(registerBrowserBootstrap({ on: ctx.on?.bind(ctx) }, options))
       // This opt-in is only for a Node-side harness. In production the actual
       // browser gets the hook from the protected script-src route above; do

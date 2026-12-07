@@ -67,6 +67,13 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
     for (const fn of list) fn()
   }
 
+  function releaseProbeLeadership() {
+    if (!probeLeaderActive) return
+    probeLeaderActive = false
+    clearLeaderAbort()
+    releaseWaiters()
+  }
+
   function clearGate() {
     if (gateTimer !== undefined) {
       clearTimeout(gateTimer)
@@ -91,11 +98,17 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
   function noteTransportFailure(entry, error) {
     if (disposed || lifetime.aborted) return
     if (entry && current !== undefined && current !== entry) return
-    if (!isTransportDegradation(error)) return
+    if (!isTransportDegradation(error)) {
+      releaseProbeLeadership()
+      return
+    }
     // Deduplicate concurrent stream errors from the same dead tunnel entry so a single
     // disconnect increments consecutiveFailures once instead of jumping straight to 15-30s.
     if (entry && current === undefined) {
-      if (failedEntries.has(entry)) return
+      if (failedEntries.has(entry)) {
+        releaseProbeLeadership()
+        return
+      }
       failedEntries.add(entry)
     }
     consecutiveFailures += 1
@@ -187,6 +200,7 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
       current = undefined
       setPhase('offline')
     }
+    releaseProbeLeadership()
     if (entry && !closedEntries.has(entry)) {
       closedEntries.add(entry)
       try { diagnostics?.record({ phase: 'carrier_drop', endpoint, hostId, entryId: entry.entryId, operation: 'lazy-drop', closeSource, errorCode }) } catch { /* diagnostics must not affect lifecycle */ }
@@ -201,6 +215,8 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
       authRecovery.set(entry, refresh)
       if (!superseded) authenticationRefreshed = true
       if (!refresh) authenticationFailure = new Error('CARRIER_RESULT_HTTP_401')
+      else consecutiveFailures = Math.min(consecutiveFailures, 1)
+      clearGate()
       drop(entry, 'auth-refused', 'CARRIER_RESULT_HTTP_401', endpoint)
     }
     return authRecovery.get(entry)

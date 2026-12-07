@@ -173,3 +173,104 @@ test('management ingress validates its envelope then invokes supplied business d
   assert.deepEqual(calls[0].params, { hostId: 'ubuntu' })
   await assert.rejects(ingress({ method: 'bad method', params: {} }), error => error.code === 'runtime-interface/invalid-method')
 })
+
+test('createRemoteHostsClient forwards standardGateway snapshot, updateStandardGateway, and createPairingQr', async () => {
+  const { createRemoteHostsClient } = await import('../packages/runtime-interface/src/client/index.js')
+  const calls = []
+  const client = createRemoteHostsClient({
+    async call(channel, method, payload) {
+      calls.push({ channel, method, payload })
+      if (method === 'status' || method === 'updateStandardGateway') {
+        return {
+          ok: true,
+          value: {
+            hosts: [{ id: 'local', kind: 'local', label: 'Local', state: 'connected', localPort: 59382 }],
+            suggestedLocalPort: 33080,
+            standardGateway: {
+              enabled: true,
+              host: '100.64.0.10',
+              port: 58942,
+              protocol: 'https',
+              tagRemoteWorkspaces: true,
+              defaultPort: 58942,
+              state: 'listening',
+              boundHost: '100.64.0.10',
+              boundPort: 58942,
+              lastError: null,
+              envManaged: false,
+              available: true,
+              tlsKeyFile: '/secret/should-not-leak.key',
+            },
+          },
+        }
+      }
+      if (method === 'createPairingQr') {
+        return {
+          ok: true,
+          value: {
+            uri: 'dsh-peer://pair?id=laptop&label=Laptop&url=https%3A%2F%2Flaptop.ts.net%3A58942&code=abc',
+            hostId: 'laptop',
+            label: 'Laptop',
+            baseUrl: 'https://laptop.ts.net:58942',
+            deviceId: 'mobile-1234',
+            expiresAt: 1796319999000,
+            ttlSec: 120,
+            internalSecret: 'strip-me',
+          },
+        }
+      }
+      throw new Error('unexpected method')
+    },
+  })
+
+  const status = await client.call('status')
+  assert.equal(status.standardGateway.state, 'listening')
+  assert.equal(status.standardGateway.boundPort, 58942)
+  assert.equal(status.standardGateway.available, true)
+  assert.equal(status.standardGateway.tlsKeyFile, undefined)
+
+  const updated = await client.call('updateStandardGateway', {
+    enabled: true,
+    host: '100.64.0.10',
+    port: 58942,
+    tagRemoteWorkspaces: true,
+  })
+  assert.equal(updated.standardGateway.enabled, true)
+
+  const qr = await client.call('createPairingQr', {})
+  assert.equal(qr.hostId, 'laptop')
+  assert.equal(qr.baseUrl, 'https://laptop.ts.net:58942')
+  assert.equal(qr.ttlSec, 120)
+  assert.equal(qr.internalSecret, undefined)
+
+  await assert.rejects(client.call('updateStandardGateway', { port: 80 }), error => error.code === 'HOST_PORT_INVALID')
+  assert.equal(calls.length, 3)
+})
+
+test('createRemoteHostsClient forwards pairingUri, gatewayUrl, and connectIp for gateway-only pairing', async () => {
+  const { createRemoteHostsClient } = await import('../packages/runtime-interface/src/client/index.js')
+  const calls = []
+  const client = createRemoteHostsClient({
+    async call(channel, method, payload) {
+      calls.push({ channel, method, payload })
+      return {
+        ok: true,
+        value: {
+          hosts: [
+            { id: 'local', kind: 'local', label: 'Local', state: 'connected', localPort: 59382 },
+            { id: 'home', kind: 'remote', label: 'Home', transport: 'gateway', gatewayUrl: 'https://home.ts.net:58942', connectIp: '100.64.0.95', state: 'connected', enabled: true, restartAvailable: true, tokenFile: '/secret/strip-me.token' },
+          ],
+          suggestedLocalPort: 0,
+        },
+      }
+    },
+  })
+  const added = await client.call('add', { pairingUri: 'dsh-peer://pair?id=home&url=https%3A%2F%2Fhome.ts.net%3A58942&code=abcdefgh1234', label: 'Home' })
+  assert.equal(added.hosts[1].transport, 'gateway')
+  assert.equal(added.hosts[1].gatewayUrl, 'https://home.ts.net:58942')
+  assert.equal(added.hosts[1].connectIp, '100.64.0.95')
+  assert.equal(added.hosts[1].tokenFile, undefined)
+  const updated = await client.call('update', { hostId: 'home', label: 'Home PC', gatewayUrl: 'https://home.ts.net:58942', connectIp: '100.64.0.95', enabled: true })
+  assert.equal(updated.hosts[1].id, 'home')
+  assert.equal(calls.length, 2)
+})

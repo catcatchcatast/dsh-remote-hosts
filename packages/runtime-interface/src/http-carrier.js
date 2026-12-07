@@ -1,5 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { randomUUID } from 'node:crypto'
+import https from 'node:https'
+import { Readable } from 'node:stream'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { classifyStreamFailure, markStreamFailure, sanitizeTransportDiagnostic } from './stream-failure.js'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -13,13 +15,87 @@ export const editTurnMethods = Object.freeze({
 
 const MUX_MAX_PAYLOAD = 32 * 1024 * 1024
 
-/** Official, in-memory authenticated loopback carrier; no token logging or RPC replay. */
-export async function createCarrier(origin, authenticatedUrl, WebSocket, signal, { diagnostics, hostId, entryId = randomUUID() } = {}) {
+function directHttpsFetch(inputUrl, init, connectIp, servername) {
+  const url = inputUrl instanceof URL ? inputUrl : new URL(inputUrl)
+  const method = init?.method ?? 'GET'
+  const rawHeaders = new Headers(init?.headers ?? {})
+  const headers = {}
+  for (const [k, v] of rawHeaders) headers[k] = v
+  headers.host = url.host
+  const signal = init?.signal
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason ?? new Error('Aborted')); return }
+    const req = https.request({
+      host: connectIp,
+      port: Number(url.port) || 443,
+      servername,
+      method,
+      path: url.pathname + url.search,
+      headers,
+    }, res => {
+      cleanup()
+      const h = new Headers()
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue
+        if (Array.isArray(v)) { for (const item of v) h.append(k, item) }
+        else h.set(k, v)
+      }
+      const noBody = res.statusCode === 204 || res.statusCode === 304 || method === 'HEAD'
+      const body = noBody ? null : Readable.toWeb(res)
+      if (noBody) res.resume()
+      resolve(new Response(body, { status: res.statusCode ?? 502, statusText: res.statusMessage ?? '', headers: h }))
+    })
+    const onAbort = () => {
+      cleanup()
+      req.destroy(signal.reason ?? new Error('Aborted'))
+      reject(signal.reason ?? new Error('Aborted'))
+    }
+    const cleanup = () => { signal?.removeEventListener('abort', onAbort) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('error', err => { cleanup(); reject(err) })
+    const body = init?.body
+    if (body == null) {
+      req.end()
+    } else if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array) {
+      req.end(body)
+    } else if (typeof body.pipe === 'function') {
+      body.pipe(req)
+    } else if (typeof body.getReader === 'function') {
+      Readable.fromWeb(body).pipe(req)
+    } else {
+      req.end(String(body))
+    }
+  })
+}
+
+/** Official, in-memory authenticated carrier (loopback HTTP or optional HTTPS peer gateway); no token logging or RPC replay. */
+export async function createCarrier(origin, authenticatedUrl, WebSocket, signal, { diagnostics, hostId, entryId = randomUUID(), allowHttps = false, bearerToken = '', extraHeaders = {}, connectIp = '' } = {}) {
   const base = new URL(origin)
-  if (base.protocol !== 'http:' || base.hostname !== '127.0.0.1' || !base.port) throw new Error('CARRIER_ORIGIN_INVALID')
-  const entry = new URL(authenticatedUrl)
-  if (entry.origin !== base.origin || entry.pathname !== '/' || !entry.searchParams.get('token')) throw new Error('CARRIER_AUTH_INVALID')
-  const exchange = await fetch(entry, { redirect: 'manual', signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
+  const validLoopbackHttp = base.protocol === 'http:' && base.hostname === '127.0.0.1' && Boolean(base.port)
+  const validHttps = allowHttps && base.protocol === 'https:' && Boolean(base.hostname)
+  if (!validLoopbackHttp && !validHttps) throw new Error('CARRIER_ORIGIN_INVALID')
+  const useDirectIp = validHttps && typeof connectIp === 'string' && connectIp.trim().length > 0
+  const directIp = useDirectIp ? connectIp.trim() : ''
+  const doFetch = (targetUrl, init) => useDirectIp ? directHttpsFetch(targetUrl, init, directIp, base.hostname) : fetch(targetUrl, init)
+  const staticHeaders = {}
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (typeof v === 'string' && v.length > 0) staticHeaders[k] = v
+    }
+  }
+  let exchange
+  if (typeof bearerToken === 'string' && bearerToken.length > 0) {
+    exchange = await doFetch(new URL('/_gateway/session', base), {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { ...staticHeaders, Authorization: `Bearer ${bearerToken}` },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    })
+  } else {
+    const entry = new URL(authenticatedUrl)
+    if (entry.origin !== base.origin || entry.pathname !== '/' || !entry.searchParams.get('token')) throw new Error('CARRIER_AUTH_INVALID')
+    exchange = await doFetch(entry, { redirect: 'manual', headers: staticHeaders, signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) })
+  }
   const cookie = exchange.headers.getSetCookie().map(value => value.split(';', 1)[0]).join('; ')
   await exchange.body?.cancel()
   if (exchange.status !== 303 || !['/', './'].includes(exchange.headers.get('location')) || !cookie) throw new Error('CARRIER_AUTH_FAILED')
@@ -39,7 +115,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
   // Share ONE multiplexed /api/remote.mux WebSocket per carrier lifetime so opening
   // additional streams (session/follow, workspace/follow, session/control, $events)
   // takes 0 RTT instead of dialing a brand new TCP + SSH channel + WS Upgrade each time.
-  const muxUrl = new URL('/api/remote.mux', base).href.replace('http:', 'ws:')
+  const muxUrl = new URL('/api/remote.mux', base).href.replace(/^http(s?):/, 'ws$1:')
   let sharedMux
 
   function closeSharedMux(reason = 'carrier-abort') {
@@ -64,7 +140,20 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
     if (sharedMux && !sharedMux.closed && (sharedMux.socket.readyState === WebSocket.OPEN || sharedMux.socket.readyState === WebSocket.CONNECTING)) {
       return sharedMux
     }
-    const socket = new WebSocket(muxUrl, { headers: { Cookie: cookie }, maxPayload: MUX_MAX_PAYLOAD })
+    const wsOptions = {
+      headers: { ...staticHeaders, Cookie: cookie },
+      maxPayload: MUX_MAX_PAYLOAD,
+      ...(useDirectIp ? {
+        servername: base.hostname,
+        lookup: (_host, opts, cb) => {
+          const family = directIp.includes(':') ? 6 : 4
+          if (typeof opts === 'function') { opts(null, directIp, family); return }
+          if (opts?.all) cb(null, [{ address: directIp, family }])
+          else cb(null, directIp, family)
+        },
+      } : {}),
+    }
+    const socket = new WebSocket(muxUrl, wsOptions)
     const streams = new Map()
     const pendingOpens = []
     let transport
@@ -197,7 +286,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
 // Public change history: docs/PUBLIC-CHANGES.md
       const officialFileUpload = url.pathname === '/api/session/uploadFileBinary'
       const workspaceFileBytes = url.pathname === '/api/workspaceFiles/readBytes' || url.pathname === '/api/officeToPdf/render' || url.pathname === '/api/officeKit/render'
-      const editMethod = url.pathname === sessionAccountPath || url.pathname === '/remote-hosts/restart' ? 'POST' : editTurnMethods[url.pathname]
+      const editMethod = url.pathname === sessionAccountPath || url.pathname === '/remote-hosts/restart' || url.pathname === '/remote-hosts/createPairingQr' ? 'POST' : editTurnMethods[url.pathname]
       if (url.origin !== base.origin || (!sidebarJson && !sidebarUpload && !sidebarFile && !officialFileUpload && !workspaceFileBytes && !editMethod && url.pathname !== '/api/upload' && !['/api/upload/v2/', '/api/file-browser/v1/'].some(prefix => url.pathname.startsWith(prefix)))) throw new Error('CARRIER_ROUTE_INVALID')
       const method = init.method ?? 'GET'
       if (editMethod && method !== editMethod) throw new Error('CARRIER_METHOD_INVALID')
@@ -213,8 +302,9 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
       for (const [key, value] of new Headers(init.headers)) {
         if (['content-type', 'content-length', 'x-session-id', 'x-file-name', 'x-file-relpath', 'x-file-path', 'range', 'if-range', 'accept', 'upload-offset', 'x-upload-offset', 'upload-length', 'x-upload-length', 'chunk-length', 'x-chunk-length', 'upload-checksum', 'x-chunk-sha256', 'chunk-sha256', 'x-file-sha256', 'file-sha256'].includes(key)) headers.set(key, value)
       }
+      for (const [k, v] of Object.entries(staticHeaders)) headers.set(k, v)
       headers.set('Cookie', cookie)
-      return fetch(url, {
+      return doFetch(url, {
         method, headers, body: init.body, redirect: 'error',
         ...(init.body == null ? {} : { duplex: 'half' }),
         signal: AbortSignal.any([signal, init.signal ?? signal]),
@@ -223,8 +313,8 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
     async call(endpoint, payload, requestSignal = signal) {
       if (endpoint !== 'host.describe' && !/^[a-zA-Z$][a-zA-Z0-9$/]*$/.test(endpoint)) throw new Error('CARRIER_ROUTE_INVALID')
       const rpcId = randomUUID()
-      const response = await fetch(new URL(`/api/${endpoint}`, base), {
-        method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      const response = await doFetch(new URL(`/api/${endpoint}`, base), {
+        method: 'POST', redirect: 'error', headers: { ...staticHeaders, 'Content-Type': 'application/json', Cookie: cookie },
 // Public change history: docs/PUBLIC-CHANGES.md
         signal: AbortSignal.any([signal, requestSignal, AbortSignal.timeout(endpoint === 'session/list' ? 60000 : 15000)]),
         body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload }),

@@ -13,7 +13,7 @@ const SIDEBAR_API_METHODS = new Set(['session.cwd', 'fs.tree', 'fs.search', 'fs.
 const MAX_SIDEBAR_JSON_BYTES = 1024 * 1024
 const MAX_EDIT_JSON_BYTES = 64 * 1024 * 1024 // dsh-edit-turn sends attachment data in the edit JSON.
 
-const routeKind = path => {
+export const fileProxyRouteKind = path => {
   if (path === sessionAccountPath) return 'json'
   if (editTurnMethods[path]) return editTurnMethods[path] === 'POST' ? 'json' : 'query-file'
   if (path === '/api/upload' || path.startsWith('/api/upload/v2/') || path.startsWith('/api/file-browser/v1/')) return 'header'
@@ -22,6 +22,7 @@ const routeKind = path => {
   if (path === '/sidebar/file') return 'query-file'
   return undefined
 }
+const routeKind = fileProxyRouteKind
 
 const finish = (request, response, status, headers = {}) => {
   request.resume()
@@ -62,14 +63,16 @@ export function createFileProxyHandler(connection, perHost, decodeId, prefix = F
     response.once('close', abort)
     try {
       const url = new URL(request.url, 'http://127.0.0.1')
-      const route = url.pathname.slice(prefix.length)
+      const route = prefix ? url.pathname.slice(prefix.length) : url.pathname
       const editMethod = editTurnMethods[route]
       const accountLookup = route === sessionAccountPath
-      const rejected = editMethod || accountLookup || route === NATIVE_FILE_UPLOAD_PATH ? connection.ownerRequestRejection(request) : connection.requestRejection(request)
-      if (rejected !== undefined) { finish(request, response, rejected); return }
-      if ((editMethod || accountLookup) && (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress)
-        || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host))) { finish(request, response, 403); return }
-      if (!url.pathname.startsWith(prefix + '/')) { finish(request, response, 404); return }
+      if (request.__dshGatewayAuthorized !== true) {
+        const rejected = editMethod || accountLookup || route === NATIVE_FILE_UPLOAD_PATH ? connection.ownerRequestRejection(request) : connection.requestRejection(request)
+        if (rejected !== undefined) { finish(request, response, rejected); return }
+        if ((editMethod || accountLookup) && (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress)
+          || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(request.headers.host))) { finish(request, response, 403); return }
+      }
+      if (prefix && !url.pathname.startsWith(prefix + '/')) { finish(request, response, 404); return }
       const kind = routeKind(route)
       if (kind === undefined) { finish(request, response, 404); return }
 
@@ -162,7 +165,7 @@ export function fileProxyBootstrap() {
     const sidebarMethods=new Set(['session.cwd','fs.tree','fs.search','fs.read','fs.write']);
     const editMethods=${JSON.stringify(editTurnMethods)};
     const accountPath=${JSON.stringify(sessionAccountPath)};
-    const isRemoteId=value=>typeof value==='string'&&value.startsWith('rh1.');
+    const isRemoteId=value=>typeof value==='string'&&(value.startsWith('rh1.')||(/^[^@\0]+__[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)&&!value.endsWith('__local'))||(/^[^@\0]+@[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)&&!value.endsWith('@local')));
     const isSidebarApi=path=>path.startsWith('/sidebar/api/')&&sidebarMethods.has(path.slice('/sidebar/api/'.length));
     const isSidebarQuery=path=>path==='/sidebar/upload'||path==='/sidebar/file';
     const isUpload=path=>path==='/api/upload'||path.startsWith('/api/upload/v2/')||path.startsWith('/api/file-browser/v1/');

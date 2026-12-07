@@ -329,9 +329,22 @@ test('LOAD155: directory-cache O(1) composite-ID event maintenance & liveEventsH
   cache.recordAuthoritative('ubuntu', { items: [{ sessionId: cid1, title: 'S1', running: false, updatedAt: 100 }] })
   cache.setLiveEventsHealthy('ubuntu', true)
 
-  // Raw ID from $events updates composite-ID item in O(1)
+  // Real official $events signature: api-session/status(sessionId, running: boolean)
+  cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/status', args: ['sess-1', true] })
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.[0]?.running, true, 'liveEventsHealthy serves fresh past 10ms TTL and updates composite item on boolean status=true')
+  cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/status', args: ['sess-1', false] })
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.[0]?.running, false, 'boolean status=false clears running in cache')
+  // Legacy object payload compatibility
   cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/status', args: ['sess-1', { running: true }] })
-  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.[0]?.running, true, 'liveEventsHealthy serves fresh past 10ms TTL and updates composite item')
+  assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999)?.items?.[0]?.running, true, 'object status payload remains backward-compatible')
+
+  // Local plain sessionId (no host suffix) also updates running via boolean status
+  cache.setLiveEventsHealthy('local', true) // pre-connected before first authoritative pull
+  cache.recordAuthoritative('local', { items: [{ sessionId: 'local-1', title: 'L1', running: false, updatedAt: 100 }] })
+  cache.applySessionEvent('local', { type: 'emit', event: 'api-session/status', args: ['local-1', true] })
+  assert.equal(cache.getFresh('local', Date.now() + 999_999)?.items?.[0]?.running, true, 'local plain sessionId preserves healthy state and updates running=true')
+  cache.applySessionEvent('local', { type: 'emit', event: 'api-session/status', args: ['local-1', false] })
+  assert.equal(cache.getFresh('local', Date.now() + 999_999)?.items?.[0]?.running, false, 'local plain sessionId updates running=false')
 
   // api-session/added inserts new item without dirtying
   cache.applySessionEvent('ubuntu', { type: 'emit', event: 'api-session/added', args: [{ sessionId: 'sess-2' }] }, { sessionId: cid2, title: 'S2', running: false })
@@ -344,7 +357,112 @@ test('LOAD155: directory-cache O(1) composite-ID event maintenance & liveEventsH
   // Disconnect invalidates healthy flag
   cache.setLiveEventsHealthy('ubuntu', false)
   assert.equal(cache.getFresh('ubuntu', Date.now() + 999_999), undefined)
+
+  // Prewarm gap: snapshot older than TTL becomes dirty when $events connects later
+  cache.recordAuthoritative('home', { items: [{ sessionId: encodeCompositeId('home', 'h1'), title: 'H1', running: false, updatedAt: 100 }] })
+  cache.setLiveEventsHealthy('home', true, Date.now() + 60_000)
+  assert.equal(cache.getFresh('home', Date.now() + 60_001), undefined, 'stale prewarm snapshot before $events connect must refresh once')
   cache.close()
+})
+
+test('LOAD157l: BrowserHostHub $events api-session/status boolean updates cached session/list running state without stale overwrite', async () => {
+  const makeLiveCarrier = initialItems => {
+    const listeners = []
+    let listCalls = 0
+    return {
+      get listCalls() { return listCalls },
+      emit(frame) {
+        const push = listeners.shift()
+        if (push) push(frame)
+        else throw new Error('no active $events listener')
+      },
+      async waitListener() {
+        while (listeners.length === 0) await delay(5)
+      },
+      carrier: {
+        upstreamVersion: '0.2.2-rc.5',
+        runtimeInterfaceCarrier: true,
+        async call(ep) {
+          if (ep === 'session/list') {
+            listCalls++
+            return { ok: true, value: { items: initialItems.map(x => ({ ...x })) } }
+          }
+          if (ep === 'workspace/list') return { ok: true, value: { items: [] } }
+          return { ok: true, value: {} }
+        },
+        async *open(ep, _payload, signal) {
+          if (ep === '$events') {
+            yield { type: 'ready', clientId: 'c-host', host: { home: '/tmp' } }
+            while (!signal.aborted) {
+              const ev = await new Promise(resolve => {
+                const onAbort = () => resolve(null)
+                signal.addEventListener('abort', onAbort, { once: true })
+                listeners.push(frame => {
+                  signal.removeEventListener('abort', onAbort)
+                  resolve(frame)
+                })
+              })
+              if (!ev) return
+              yield ev
+            }
+          }
+        },
+      },
+    }
+  }
+  const local = makeLiveCarrier([
+    { sessionId: 'sess-a', title: 'A', running: false, blank: false, updatedAt: 1000 },
+    { sessionId: 'sess-b', title: 'B', running: true, blank: false, updatedAt: 900 },
+  ])
+  const ubuntu = makeLiveCarrier([
+    { sessionId: 'u-1', title: 'U1', running: false, blank: false, updatedAt: 800 },
+  ])
+  const hub = new BrowserHostHub({
+    perHost: new Map([['local', local.carrier], ['ubuntu', ubuntu.carrier]]),
+    directoryCacheTtlMs: 30_000,
+    activityCoalesceMs: 0,
+  })
+  const ac = new AbortController()
+  const stream = hub.openStream('$events', { args: {} }, ac.signal)
+  const first = await stream.next()
+  assert.equal(first.value?.type, 'ready')
+  await local.waitListener()
+  await ubuntu.waitListener()
+
+  const snap1 = await hub.call('session/list', { args: { _request: {} } })
+  assert.equal(snap1.ok, true)
+  assert.equal(local.listCalls, 1)
+  assert.equal(ubuntu.listCalls, 1)
+  const u1Id = encodeCompositeId('ubuntu', 'u-1')
+  assert.equal(snap1.value.items.find(s => s.sessionId === 'sess-a')?.running, false)
+  assert.equal(snap1.value.items.find(s => s.sessionId === 'sess-b')?.running, true)
+  assert.equal(snap1.value.items.find(s => s.sessionId === u1Id)?.running, false)
+
+  // Emit real official boolean api-session/status transitions across local and remote hosts
+  const emitAndWait = async (host, frame) => {
+    const waitPump = stream.next()
+    await host.waitListener()
+    host.emit(frame)
+    return waitPump
+  }
+  const ev1 = await emitAndWait(local, { type: 'emit', event: 'api-session/status', args: ['sess-a', true] })
+  assert.deepEqual(ev1.value, { type: 'emit', event: 'api-session/status', args: ['sess-a', true] })
+  const ev2 = await emitAndWait(local, { type: 'emit', event: 'api-session/status', args: ['sess-b', false] })
+  assert.deepEqual(ev2.value, { type: 'emit', event: 'api-session/status', args: ['sess-b', false] })
+  const ev3 = await emitAndWait(ubuntu, { type: 'emit', event: 'api-session/status', args: ['u-1', true] })
+  assert.deepEqual(ev3.value, { type: 'emit', event: 'api-session/status', args: [u1Id, true] })
+
+  // Cached session/list refresh (as triggered by refreshList()) must return updated running flags without re-scanning backend
+  const snap2 = await hub.call('session/list', { args: { _request: {} } })
+  assert.equal(snap2.ok, true)
+  assert.equal(local.listCalls, 1, 'local cached session/list served from directoryCache')
+  assert.equal(ubuntu.listCalls, 1, 'ubuntu cached session/list served from directoryCache')
+  assert.equal(snap2.value.items.find(s => s.sessionId === 'sess-a')?.running, true, 'local sess-a running=true reflected in cached session/list')
+  assert.equal(snap2.value.items.find(s => s.sessionId === 'sess-b')?.running, false, 'local sess-b running=false reflected in cached session/list')
+  assert.equal(snap2.value.items.find(s => s.sessionId === u1Id)?.running, true, 'remote ubuntu u-1 running=true reflected in cached session/list')
+
+  ac.abort()
+  hub.closeDirectoryCache()
 })
 
 test('LOAD155: lazyCarrier deduplicates concurrent failures on a single dead entry (no backoff avalanche)', async () => {
@@ -505,4 +623,199 @@ test('LOAD155: publishBootstrap preserves non-ASCII UTF-8 bytes in immutable aut
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true })
   }
+})
+
+test('LOAD156: session/control coalesces high-frequency telemetry projections into one batched frame while preserving urgent 0ms delivery and monotonic seq', async () => {
+  const framesToPush = []
+  let pushWake
+  const push = frame => { framesToPush.push(frame); pushWake?.(); pushWake = undefined }
+  const carrier = {
+    upstreamVersion: '0.2.2-rc.5',
+    runtimeInterfaceCarrier: true,
+    async call() { return { ok: true, value: {} } },
+    async *open(endpoint, _payload, signal) {
+      if (endpoint !== 'session/control') return
+      yield { type: 'baseline', value: { queues: {}, jobs: {}, projections: {} } }
+      while (!signal.aborted) {
+        if (framesToPush.length === 0) {
+          await new Promise(resolve => {
+            pushWake = resolve
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          if (signal.aborted) break
+        }
+        while (framesToPush.length > 0) yield framesToPush.shift()
+      }
+    },
+  }
+  const hub = new BrowserHostHub({
+    perHost: new Map([['local', carrier]]),
+    browserVersion: '0.2.2-rc.5',
+    controlCoalesceMs: 120,
+  })
+  const life = new AbortController()
+  const it = hub.openStream('session/control', { args: {} }, life.signal)[Symbol.asyncIterator]()
+  const base = await it.next()
+  assert.equal(base.value.type, 'baseline')
+
+  for (let i = 1; i <= 10; i++) {
+    push({ type: 'projection', sessionId: 's1', seq: i * 2 - 1, changes: [{ key: 'tokenUsage', val: { tokens: i * 100 } }] })
+    push({ type: 'projection', sessionId: 's1', seq: i * 2, changes: [{ key: 'sessionStats', val: { steps: i } }] })
+  }
+  const batched = (await it.next()).value
+  assert.equal(batched.type, 'projection')
+  assert.equal(batched.seq, 20)
+  assert.deepEqual(
+    Object.fromEntries(batched.changes.map(c => [c.key, c.val])),
+    { tokenUsage: { tokens: 1000 }, sessionStats: { steps: 10 } },
+  )
+
+  const t0 = Date.now()
+  push({ type: 'projection', sessionId: 's1', seq: 21, changes: [{ key: 'contextPressure', val: { projectedTokens: 5000 } }] })
+  push({ type: 'projection', sessionId: 's1', seq: 22, changes: [{ key: 'userQuestions', val: { active: [{ id: 'q1' }] } }] })
+  const f1 = (await it.next()).value
+  const f2 = (await it.next()).value
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 80, `expected urgent userQuestions in <80ms (bypassing 120ms coalesce), got ${elapsed}ms`)
+  assert.equal(f1.seq, 21)
+  assert.equal(f1.changes[0].key, 'contextPressure')
+  assert.equal(f2.seq, 22)
+  assert.equal(f2.changes[0].key, 'userQuestions')
+
+  life.abort()
+  await it.return()
+})
+
+test('LOAD156: $events api-session/activity uses 0ms leading + trailing coalesce and drops stale activity on removed', async () => {
+  const framesToPush = []
+  let pushWake
+  const push = frame => { framesToPush.push(frame); pushWake?.(); pushWake = undefined }
+  const carrier = {
+    upstreamVersion: '0.2.2-rc.5',
+    runtimeInterfaceCarrier: true,
+    async call(ep) {
+      if (ep === 'session/list') return { ok: true, value: { items: [] } }
+      return { ok: true, value: {} }
+    },
+    async *open(endpoint, _payload, signal) {
+      if (endpoint !== '$events') return
+      yield { type: 'ready', clientId: 'c1', host: { home: '/home/test' } }
+      while (!signal.aborted) {
+        if (framesToPush.length === 0) {
+          await new Promise(resolve => {
+            pushWake = resolve
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          })
+          if (signal.aborted) break
+        }
+        while (framesToPush.length > 0) yield framesToPush.shift()
+      }
+    },
+  }
+  const hub = new BrowserHostHub({
+    perHost: new Map([['local', carrier]]),
+    browserVersion: '0.2.2-rc.5',
+    activityCoalesceMs: 120,
+  })
+  const life = new AbortController()
+  const it = hub.openStream('$events', { args: {} }, life.signal)[Symbol.asyncIterator]()
+  const ready = await it.next()
+  assert.equal(ready.value.type, 'ready')
+
+  const t0 = Date.now()
+  push({ type: 'emit', event: 'api-session/activity', args: ['sess-a', 1000] })
+  const first = (await it.next()).value
+  assert.equal(first.event, 'api-session/activity')
+  assert.equal(first.args[1], 1000)
+  assert.ok(Date.now() - t0 < 80, 'leading-edge activity must be immediate')
+
+  for (let i = 1; i <= 10; i++) {
+    push({ type: 'emit', event: 'api-session/activity', args: ['sess-a', 2000 + i] })
+  }
+  const trailing = (await it.next()).value
+  assert.equal(trailing.event, 'api-session/activity')
+  assert.equal(trailing.args[1], 2010)
+
+  push({ type: 'emit', event: 'api-session/activity', args: ['sess-a', 3001] })
+  push({ type: 'emit', event: 'api-session/status', args: ['sess-a', false] })
+  const flushedAct = (await it.next()).value
+  const statusEv = (await it.next()).value
+  assert.equal(flushedAct.event, 'api-session/activity')
+  assert.equal(flushedAct.args[1], 3001)
+  assert.equal(statusEv.event, 'api-session/status')
+  assert.equal(statusEv.args[1], false)
+
+  life.abort()
+  await it.return()
+})
+
+test('LOAD157m: lazyCarrier releases probe leadership on 401 auth-refused and non-transport errors (no waitReady self-deadlock)', async () => {
+  const life = new AbortController()
+  let connectAttempt = 0
+  let openAttempt = 0
+  const carrier = lazyCarrier(async () => {
+    connectAttempt++
+    const attemptId = connectAttempt
+    return {
+      entryId: `entry-${attemptId}`,
+      closed: new Promise(() => {}),
+      close() {},
+      carrier: {
+        upstreamVersion: '0.2.2-rc.5',
+        async call() { return { ok: true, value: {} } },
+        async *open() {
+          openAttempt++
+          if (openAttempt === 1 || openAttempt === 2) {
+            // Two transport failures on cached entry push consecutiveFailures=2 (offline) while entry remains current
+            throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+          }
+          if (openAttempt === 3) {
+            // Peer restarted and rejects stale WS cookie with 401 while elected leader holds probeLeaderActive=true!
+            throw Object.assign(new Error('CARRIER_STREAM_UNAUTHORIZED'), { httpStatus: 401 })
+          }
+          if (openAttempt === 4) {
+            // Non-transport error on leader must also release probeLeaderActive cleanly
+            throw new Error('UNEXPECTED_BUSINESS_ERROR')
+          }
+          yield { type: 'ready', clientId: `c-recovered-${attemptId}`, host: { home: '/tmp' } }
+        },
+      },
+    }
+  }, life.signal, { probeBackoffMs: [15, 30, 50], offlineThreshold: 2, jitterRatio: 0 })
+
+  const raceTimeout = (p, ms, msg) => Promise.race([p, delay(ms).then(() => { throw new Error(msg) })])
+  const drainErr = async () => {
+    try {
+      for await (const _ of carrier.open('$events', { args: {} }, life.signal)) {}
+      return undefined
+    } catch (e) { return e }
+  }
+
+  // 1. Two connect-failed errors on cached entry push carrier to offline (consecutiveFailures=2)
+  assert.match((await drainErr())?.message ?? '', /ECONNREFUSED/)
+  assert.match((await drainErr())?.message ?? '', /ECONNREFUSED/)
+  assert.equal(carrier.getState(), 'offline')
+
+  // 2. Leader wins waitReady() (probeLeaderActive=true) -> open() hits HTTP 401 on cached entry
+  await carrier.waitReady(life.signal)
+  const err401 = await drainErr()
+  assert.equal(err401?.message, 'CARRIER_DISCONNECTED', 'first 401 drops stale entry and maps to recoverable CARRIER_DISCONNECTED')
+
+  // 3. Subsequent waitReady() MUST NOT self-deadlock in healthyWaiters
+  await raceTimeout(carrier.waitReady(life.signal), 300, 'DEADLOCK: waitReady hung after 401 auth-refused')
+
+  // 4. Non-transport error while leader is active must also release leadership
+  assert.match((await drainErr())?.message ?? '', /UNEXPECTED_BUSINESS_ERROR/)
+  await raceTimeout(carrier.waitReady(life.signal), 300, 'DEADLOCK: waitReady hung after non-transport error')
+
+  // 5. Next open() succeeds on fresh entry and returns carrier to connected
+  const frames = []
+  for await (const frame of carrier.open('$events', { args: {} }, life.signal)) {
+    frames.push(frame)
+    break
+  }
+  assert.equal(frames[0]?.type, 'ready')
+  assert.equal(carrier.getState(), 'connected')
+  assert.equal(connectAttempt, 2, 'fresh entry created after 401 drop')
+  life.abort()
 })

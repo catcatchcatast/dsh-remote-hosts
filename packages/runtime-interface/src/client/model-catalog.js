@@ -9,9 +9,26 @@ const MODEL_SETTINGS_NS = /(?:llm|model|provider|credential|adapter|subscription
 
 export function sessionModelHost(sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 4096) throw fail('MODEL_SESSION_ID_INVALID')
-  if (!sessionId.startsWith('rh1.')) return 'local'
+  if (!sessionId.startsWith('rh1.') && !sessionId.includes('__') && !sessionId.includes('@')) return 'local'
   const cached = hostCache.get(sessionId)
   if (cached !== undefined) return cached
+  if (!sessionId.startsWith('rh1.')) {
+    const dunder = sessionId.indexOf('__')
+    if (dunder > 0 && dunder < sessionId.length - 2 && sessionId.indexOf('__', dunder + 2) === -1 && !sessionId.includes('\0')) {
+      const host = sessionId.slice(dunder + 2)
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(host) || host.includes('__')) throw fail('MODEL_SESSION_ID_INVALID')
+      if (hostCache.size >= 512) hostCache.clear()
+      hostCache.set(sessionId, host)
+      return host
+    }
+    const at = sessionId.indexOf('@')
+    if (at <= 0 || at >= sessionId.length - 1 || sessionId.indexOf('@', at + 1) !== -1 || sessionId.includes('\0')) throw fail('MODEL_SESSION_ID_INVALID')
+    const host = sessionId.slice(at + 1)
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(host)) throw fail('MODEL_SESSION_ID_INVALID')
+    if (hostCache.size >= 512) hostCache.clear()
+    hostCache.set(sessionId, host)
+    return host
+  }
   const parts = /^rh1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(sessionId)
   if (!parts) throw fail('MODEL_SESSION_ID_INVALID')
   try {

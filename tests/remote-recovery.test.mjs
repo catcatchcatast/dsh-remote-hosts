@@ -164,11 +164,11 @@ test('host membership publishes after insertion, once per absence', async () => 
   const lifetime = new AbortController()
   const control = createRemoteHostControl({ perHost, seedTargets: [], lifetime: lifetime.signal, runtimeInterface: {},
     onHostAdded: id => added.push(perHost.get(id)?.hostId) })
-  const target = { id: 'peer', alias: 'peer', configFile: 'config', localPort: 32000, remotePort: 3080 }
+  const target = { id: 'peer', label: 'Peer', transport: 'gateway', gatewayUrl: 'https://peer.ts.net:58942', tokenFile: '/tmp/peer.token' }
   try {
     await control.hydrate([target])
     await control.hydrate([{ ...target, label: 'renamed' }])
-    await control.hydrate([{ ...target, localPort: 32001 }])
+    await control.hydrate([{ ...target, connectIp: '100.64.0.99' }])
     assert.deepEqual(added, ['peer'])
     await control.disconnect('peer')
     await control.hydrate([{ ...target, enabled: false }])

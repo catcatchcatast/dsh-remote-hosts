@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
-const CACHE_VERSION = 1
+const CACHE_VERSION = 3
 const MAX_PERSISTED_ITEMS_PER_HOST = 10_000
 const DEFAULT_PERSIST_DELAY_MS = 2_000
 const DEFAULT_TTL_MS = 30_000
@@ -26,25 +26,44 @@ function computeFingerprint(items) {
   return `${items.length}:${running}:${maxUpdated}:${first}:${last}`
 }
 
+function indexItemId(byId, byRawId, byRawSuffix, id, idx) {
+  byId.set(id, idx)
+  if (id.startsWith('rh1.')) {
+    const dot = id.indexOf('.', 4)
+    if (dot > 4) byRawSuffix.set(id.slice(dot + 1), idx)
+    return
+  }
+  const dunder = id.indexOf('__')
+  if (dunder > 0 && id.indexOf('__', dunder + 2) === -1) {
+    byRawId.set(id.slice(0, dunder), idx)
+    return
+  }
+  const at = id.indexOf('@')
+  if (at > 0 && id.indexOf('@', at + 1) === -1) {
+    byRawId.set(id.slice(0, at), idx)
+  }
+}
+
 function buildIndex(items) {
   const byId = new Map()
+  const byRawId = new Map()
   const byRawSuffix = new Map()
   for (let i = 0; i < items.length; i++) {
     const id = items[i]?.sessionId ?? items[i]?.id
     if (typeof id !== 'string') continue
-    byId.set(id, i)
-    if (id.startsWith('rh1.')) {
-      const dot = id.indexOf('.', 4)
-      if (dot > 4) byRawSuffix.set(id.slice(dot + 1), i)
-    }
+    indexItemId(byId, byRawId, byRawSuffix, id, i)
   }
-  return { byId, byRawSuffix }
+  return { byId, byRawId, byRawSuffix }
 }
 
 function findItemIndex(entry, targetId) {
   if (!entry || typeof targetId !== 'string') return -1
   let idx = entry.byId.get(targetId)
   if (idx !== undefined) return idx
+  if (entry.byRawId?.size > 0) {
+    idx = entry.byRawId.get(targetId)
+    if (idx !== undefined) return idx
+  }
   if (entry.byRawSuffix.size > 0) {
     const b64 = Buffer.from(targetId, 'utf8').toString('base64url')
     idx = entry.byRawSuffix.get(b64)
@@ -66,6 +85,7 @@ export function createDirectoryCache({
   persistDelayMs = DEFAULT_PERSIST_DELAY_MS,
 } = {}) {
   const hosts = new Map()
+  const healthyHosts = new Set()
   let persistTimer
   let persistPending = false
   let persisting = false
@@ -79,10 +99,11 @@ export function createDirectoryCache({
       for (const [hostId, saved] of Object.entries(parsed.hosts)) {
         if (!Array.isArray(saved?.items)) continue
         const items = saved.items
-        const { byId, byRawSuffix } = buildIndex(items)
+        const { byId, byRawId, byRawSuffix } = buildIndex(items)
         hosts.set(hostId, {
           items,
           byId,
+          byRawId,
           byRawSuffix,
           fingerprint: typeof saved.fingerprint === 'string' ? saved.fingerprint : computeFingerprint(items),
           authoritative: false,
@@ -172,27 +193,36 @@ export function createDirectoryCache({
     hasAnyCachedHost(hostIds) {
       return hostIds.some(id => hosts.has(id))
     },
-    setLiveEventsHealthy(hostId, healthy) {
+    setLiveEventsHealthy(hostId, healthy, now = Date.now()) {
+      const next = Boolean(healthy)
+      const wasHealthy = healthyHosts.has(hostId)
+      if (next) healthyHosts.add(hostId)
+      else healthyHosts.delete(hostId)
       const entry = hosts.get(hostId)
       if (!entry) return
-      entry.liveEventsHealthy = Boolean(healthy)
-      if (!healthy) entry.dirty = true
+      entry.liveEventsHealthy = next
+      if (!next) {
+        entry.dirty = true
+      } else if (!wasHealthy && entry.authoritative && ttlMs > 0 && now - entry.syncedAt > ttlMs) {
+        entry.dirty = true
+      }
     },
     recordAuthoritative(hostId, value) {
       const items = Array.isArray(value?.items) ? [...value.items] : []
       const fingerprint = computeFingerprint(items)
       const prev = hosts.get(hostId)
       const changed = !prev || prev.fingerprint !== fingerprint
-      const { byId, byRawSuffix } = buildIndex(items)
+      const { byId, byRawId, byRawSuffix } = buildIndex(items)
       hosts.set(hostId, {
         items,
         byId,
+        byRawId,
         byRawSuffix,
         fingerprint,
         authoritative: true,
         hydratedFromDisk: false,
         dirty: false,
-        liveEventsHealthy: prev?.liveEventsHealthy ?? false,
+        liveEventsHealthy: healthyHosts.has(hostId) || (prev?.liveEventsHealthy ?? false),
         syncedAt: Date.now(),
       })
       if (changed) schedulePersist()
@@ -216,11 +246,7 @@ export function createDirectoryCache({
           } else {
             const idx = entry.items.length
             entry.items.push(mappedItem)
-            entry.byId.set(id, idx)
-            if (id.startsWith('rh1.')) {
-              const dot = id.indexOf('.', 4)
-              if (dot > 4) entry.byRawSuffix.set(id.slice(dot + 1), idx)
-            }
+            indexItemId(entry.byId, entry.byRawId, entry.byRawSuffix, id, idx)
           }
           entry.fingerprint = computeFingerprint(entry.items)
           schedulePersist()
@@ -233,18 +259,23 @@ export function createDirectoryCache({
           entry.items.splice(idx, 1)
           const rebuilt = buildIndex(entry.items)
           entry.byId = rebuilt.byId
+          entry.byRawId = rebuilt.byRawId
           entry.byRawSuffix = rebuilt.byRawSuffix
           entry.fingerprint = computeFingerprint(entry.items)
           schedulePersist()
         }
         return
       }
-      if (event === 'api-session/status' && typeof args?.[0] === 'string' && args[1] && typeof args[1] === 'object') {
-        const running = args[1].running
+      if (event === 'api-session/status' && typeof args?.[0] === 'string') {
+        const running = typeof args[1] === 'boolean'
+          ? args[1]
+          : (args[1] && typeof args[1] === 'object' ? args[1].running : undefined)
         if (typeof running === 'boolean') {
           const idx = findItemIndex(entry, args[0])
           if (idx >= 0 && entry.items[idx].running !== running) {
             entry.items[idx] = { ...entry.items[idx], running }
+            entry.fingerprint = computeFingerprint(entry.items)
+            schedulePersist()
           }
         }
         return
@@ -264,6 +295,7 @@ export function createDirectoryCache({
       }
     },
     removeHost(hostId) {
+      healthyHosts.delete(hostId)
       if (hosts.delete(hostId)) schedulePersist()
     },
     flush: flushSync,

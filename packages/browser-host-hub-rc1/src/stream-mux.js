@@ -146,7 +146,10 @@ export function serveStreamSocket(socket, hub, options = {}) {
     maxSocketQueuedBytes: positiveLimit(options.maxSocketQueuedBytes, maxFrameBytes * 4),
   }
   const sessionFollowFrameBytes = positiveLimit(options.maxFrameBytes, 32 * 1024 * 1024)
+  const allowArbitraryStreamIds = options.allowArbitraryStreamIds === true
+  const passthrough = options.passthrough && typeof options.passthrough.open === 'function' ? options.passthrough : undefined
   const streams = new Map()
+  const passthroughStreams = new Set()
   let open = true
   let streamPrefix
   let lastStreamNumber = 0
@@ -166,6 +169,8 @@ export function serveStreamSocket(socket, hub, options = {}) {
     const failure = reason === undefined ? transportError() : transportError(reason)
     for (const record of streams.values()) closeIterator(record, failure)
     streams.clear()
+    passthroughStreams.clear()
+    try { passthrough?.close?.() } catch { /* best-effort teardown */ }
     if (socket.readyState === 1) {
       try { socket.close?.(1011, 'stream transport failure') } catch { /* socket is already failing */ }
     }
@@ -185,6 +190,13 @@ export function serveStreamSocket(socket, hub, options = {}) {
       failSocket(backpressureError('socket'))
       return
     }
+    if (passthroughStreams.has(streamId)) {
+      passthroughStreams.delete(streamId)
+      try { passthrough?.cancel?.(streamId) } catch {}
+      sender.drop(streamId)
+      sender.enqueue(streamId, { type: 'error', streamId, error: streamError(backpressureError(kind), 'live') }, true)
+      return
+    }
     const record = streams.get(streamId)
     if (record === undefined || record.terminal) return
     sender.drop(streamId)
@@ -193,6 +205,9 @@ export function serveStreamSocket(socket, hub, options = {}) {
   const sender = new BoundedSocketSender(socket, limits, overflow, failSocket)
 
   const acceptStreamId = streamId => {
+    if (allowArbitraryStreamIds) {
+      return typeof streamId === 'string' && streamId.length > 0 && streamId.length <= 256 && !streams.has(streamId) && !passthroughStreams.has(streamId)
+    }
     const separator = typeof streamId === 'string' ? streamId.lastIndexOf(':') : -1
     if (separator <= 0) return false
     const prefix = streamId.slice(0, separator)
@@ -207,6 +222,11 @@ export function serveStreamSocket(socket, hub, options = {}) {
   }
 
   const cancel = streamId => {
+    if (passthroughStreams.delete(streamId)) {
+      sender.drop(streamId)
+      try { passthrough?.cancel?.(streamId) } catch {}
+      return
+    }
     const record = streams.get(streamId)
     if (record === undefined || record.terminal) return
     record.terminal = true
@@ -216,9 +236,40 @@ export function serveStreamSocket(socket, hub, options = {}) {
   }
   const start = message => {
     const { streamId, endpoint, payload } = message
-    if (typeof streamId !== 'string' || streamId.length === 0 || typeof endpoint !== 'string' || !STREAM_ENDPOINTS.has(endpoint)) {
+    if (typeof streamId !== 'string' || streamId.length === 0 || typeof endpoint !== 'string') {
       if (typeof streamId === 'string' && streamId.length > 0) {
         sender.enqueue(streamId, { type: 'error', streamId, error: streamError(protocolError('browser-host-hub-rc1/invalid-stream-request', 'Invalid stream open request'), 'bootstrap') }, true)
+      }
+      return
+    }
+    if (!STREAM_ENDPOINTS.has(endpoint)) {
+      if (!passthrough) {
+        sender.enqueue(streamId, { type: 'error', streamId, error: streamError(protocolError('browser-host-hub-rc1/invalid-stream-request', 'Invalid stream open request'), 'bootstrap') }, true)
+        return
+      }
+      if (!acceptStreamId(streamId)) {
+        try { socket.close?.(1008, 'duplicate stream id') } finally { failSocket() }
+        return
+      }
+      passthroughStreams.add(streamId)
+      try {
+        passthrough.open(streamId, endpoint, payload, {
+          onItem(value) {
+            if (!open || !passthroughStreams.has(streamId)) return
+            sender.enqueue(streamId, { type: 'item', streamId, value }, false, maxFrameBytes)
+          },
+          onEnd() {
+            if (!open || !passthroughStreams.delete(streamId)) return
+            sender.enqueue(streamId, { type: 'end', streamId }, true)
+          },
+          onError(error) {
+            if (!open || !passthroughStreams.delete(streamId)) return
+            sender.enqueue(streamId, { type: 'error', streamId, error: isRecord(error) && typeof error.code === 'string' ? error : streamError(error, 'live') }, true)
+          },
+        })
+      } catch (error) {
+        passthroughStreams.delete(streamId)
+        sender.enqueue(streamId, { type: 'error', streamId, error: streamError(error, 'bootstrap') }, true)
       }
       return
     }
@@ -262,13 +313,25 @@ export function serveStreamSocket(socket, hub, options = {}) {
   socket.on('message', raw => {
     if (!open) return
     let message
-    try { message = decodeBrowserStreamFrame(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8')) } catch {
+    const text = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8')
+    try {
+      if (passthrough) {
+        const parsed = JSON.parse(text)
+        if (!isRecord(parsed) || !['open', 'cancel', 'item', 'end'].includes(parsed.type)) throw new Error('invalid frame')
+        message = parsed
+      } else {
+        message = decodeBrowserStreamFrame(text)
+      }
+    } catch {
       try { socket.close?.(1008, 'invalid stream protocol') } finally { failSocket() }
       return
     }
     if (!isRecord(message)) return
     if (message.type === 'open') start(message)
     else if (message.type === 'cancel' && typeof message.streamId === 'string') cancel(message.streamId)
+    else if ((message.type === 'item' || message.type === 'end') && typeof message.streamId === 'string' && passthroughStreams.has(message.streamId)) {
+      try { passthrough?.send?.(message.streamId, message) } catch {}
+    }
   })
   socket.once('close', failSocket)
   socket.once('error', failSocket)

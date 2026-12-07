@@ -1,13 +1,20 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 // CHG-20261125-095408-sidebar-hit-3a74d1f6：库存只关心成员变化；本机身份无需逐条解码。
+const HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 function encodeHost(hostId) {
-  if (typeof hostId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(hostId)) throw new TypeError('HOST_ID_INVALID')
+  if (typeof hostId !== 'string' || !HOST_ID_RE.test(hostId)) throw new TypeError('HOST_ID_INVALID')
   return btoa(hostId).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
 }
 const localPrefix = 'rh1.' + encodeHost('local') + '.'
 function hostRowSelector(kind, hostId) {
-  const host = hostId === undefined ? '' : encodeHost(hostId) + '.'
-  return `[role="treeitem"][data-row-key^="${kind}:rh1.${host}"]`
+  if (hostId === undefined) {
+    return `[role="treeitem"][data-row-key^="${kind}:"]`
+  }
+  const encoded = encodeHost(hostId)
+  if (hostId === 'local') {
+    return `[role="treeitem"][data-row-key^="${kind}:"]:is([data-row-key$="__local"],[data-row-key$="@local"],[data-row-key^="${kind}:rh1.${encoded}."],:not([data-row-key*="__"]):not([data-row-key*="@"]):not([data-row-key^="${kind}:rh1."]))`
+  }
+  return `[role="treeitem"][data-row-key^="${kind}:"]:is([data-row-key$="__${hostId}"],[data-row-key$="@${hostId}"],[data-row-key^="${kind}:rh1.${encoded}."])`
 }
 
 export const workspaceHostSelector = hostId => hostRowSelector('workspace', hostId)
@@ -16,9 +23,21 @@ export const sessionHostSelector = hostId => hostRowSelector('session', hostId)
 const validRemoteTokens = new Set()
 const invalidRemoteTokens = new Set()
 
-/** 官方复合工作区身份只在接口叶解释；按 hostToken 缓存校验，避免重复 atob/btoa。 */
+/** 官方复合工作区身份只在接口叶解释；支持 `<id>__<host>`（零解码、兼容插件正则）与 `@`/`rh1.`。 */
 export function hasRemoteIdentity(id) {
-  if (typeof id !== 'string' || !id.startsWith('rh1.') || id.startsWith(localPrefix)) return false
+  if (typeof id !== 'string' || id.length === 0) return false
+  if (!id.startsWith('rh1.')) {
+    const dunder = id.indexOf('__')
+    if (dunder > 0 && dunder < id.length - 2 && id.indexOf('__', dunder + 2) === -1) {
+      const host = id.slice(dunder + 2)
+      return host !== 'local' && HOST_ID_RE.test(host) && !host.includes('__')
+    }
+    const at = id.indexOf('@')
+    if (at <= 0 || at >= id.length - 1 || id.indexOf('@', at + 1) !== -1) return false
+    const host = id.slice(at + 1)
+    return host !== 'local' && HOST_ID_RE.test(host)
+  }
+  if (id.startsWith(localPrefix)) return false
   const secondDot = id.indexOf('.', 4)
   if (secondDot <= 4 || secondDot >= id.length - 1 || id.indexOf('.', secondDot + 1) !== -1) return false
   const hostToken = id.slice(4, secondDot)

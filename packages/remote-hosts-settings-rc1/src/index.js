@@ -1,18 +1,13 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createDispatcher, CHANNEL } from './dispatch.js'
 import { storePath } from './store.js'
-import { isConcreteSshAlias } from './ssh-aliases.js'
 
 export const name = 'remote-hosts-settings-rc1'
 export const inject = ['webServer', 'runtimeInterface', 'remoteHostsControl']
-
-function defaultConfigFile() {
-  return join(homedir(), '.ssh', 'config')
-}
 
 function helperReadable(port) {
   try {
@@ -22,30 +17,13 @@ function helperReadable(port) {
   }
 }
 
-function readSshConfig(path) {
-  try {
-    return readFileSync(path, 'utf8')
-  } catch {
-    return ''
-  }
-}
-
-function verifyAlias(configFile, alias) {
-  if (!isConcreteSshAlias(alias)) return Promise.reject(new Error('HOST_ALIAS_INVALID'))
-  return new Promise((resolve, reject) => {
-    const child = spawn('ssh', ['-G', '-F', configFile, '-o', 'BatchMode=yes', alias], {
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    child.stdout.resume()
-    child.stderr.resume()
-    const timer = setTimeout(() => child.kill(), 10000)
-    child.once('error', () => { clearTimeout(timer); reject(new Error('SSH_ALIAS_UNAVAILABLE')) })
-    child.once('close', code => {
-      clearTimeout(timer)
-      if (code === 0) resolve()
-      else reject(new Error('SSH_ALIAS_UNAVAILABLE'))
-    })
+function linuxSystemdRestart() {
+  const child = spawn('systemctl', ['--user', 'restart', 'dsh-web.service'], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
   })
+  child.unref?.()
 }
 
 export function apply(ctx) {
@@ -53,22 +31,28 @@ export function apply(ctx) {
   const control = ctx.remoteHostsControl
   const dispatch = createDispatcher({
     seedTargets: control.getConfiguredTargets(),
-    configFile: defaultConfigFile(),
     webPort: ctx.webServer.port,
     storeFile: storePath(),
-    readSshConfig: async path => readSshConfig(path),
-    verifyAlias,
     helperReadable,
     control,
+    standardGatewayControl: () => ctx.get?.('standardGatewayControl') ?? ctx.root?.get?.('standardGatewayControl') ?? ctx.standardGatewayControl,
     localRuntime: ctx.runtimeInterface.localRuntime,
+    localRestartFallback: process.platform === 'linux' ? linuxSystemdRestart : undefined,
     diagnostics: ctx.runtimeInterface.diagnostics,
   })
   if (typeof ctx.runtimeInterface?.registerManagementRpc !== 'function') throw new TypeError('management interface is required')
   return ctx.effect(() => {
     void dispatch.boot().catch(() => {})
-    return ctx.runtimeInterface.registerManagementRpc({
+    const stopGatewayWatch = typeof ctx.inject === 'function'
+      ? ctx.inject(['standardGatewayControl'], () => { void dispatch.hydrateStandardGateway?.().catch(() => {}) })
+      : undefined
+    const stopRpc = ctx.runtimeInterface.registerManagementRpc({
       channel: CHANNEL,
       dispatch: ({ method, params, signal }) => dispatch(method, params, signal),
     })
+    return () => {
+      try { typeof stopGatewayWatch === 'function' ? stopGatewayWatch() : stopGatewayWatch?.dispose?.() } catch { /* ignore */ }
+      stopRpc?.()
+    }
   }, 'remote-hosts-settings-rc1: rpc')
 }

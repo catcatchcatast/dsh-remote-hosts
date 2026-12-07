@@ -1,5 +1,6 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { qrSvgPath } from './qr-svg.js'
 
 const card = {
   border: '1px solid var(--dsw-alias-border-l2)',
@@ -29,7 +30,6 @@ const input = {
   colorScheme: 'light dark',
 }
 const muted = { margin: 0, fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' }
-const optionStyle = { color: 'var(--dsw-alias-label-primary, #222)', background: 'var(--dsw-alias-bg-base, #fff)' }
 
 function browserDiagnosticsSnapshot() {
   if (typeof window === 'undefined') return 'notAvailable'
@@ -42,11 +42,11 @@ function browserDiagnosticsSnapshot() {
   }
 }
 
-function downloadDiagnostics(value) {
-  const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }))
+function downloadJsonFile(filename, value) {
+  const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2) + '\n'], { type: 'application/json' }))
   const link = document.createElement('a')
   link.href = objectUrl
-  link.download = 'dsh-remote-diagnostics.json'
+  link.download = filename
   try {
     document.body?.appendChild(link)
     link.click()
@@ -58,7 +58,6 @@ function downloadDiagnostics(value) {
   }
 }
 
-
 function errorText(t, code) {
   if (!code) return ''
   const key = `error_${code}`
@@ -66,8 +65,155 @@ function errorText(t, code) {
   return text === key ? t('error_HOST_UNAVAILABLE') : text
 }
 
-function HostCard({ host, t, busy, onAction, onEdit }) {
+function previewPairingInput(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  try {
+    let uri = text
+    let json = null
+    if (text.startsWith('{')) {
+      json = JSON.parse(text)
+      if (!json || typeof json !== 'object' || Array.isArray(json)) return null
+      uri = typeof json.uri === 'string' ? json.uri.trim() : ''
+    }
+    let url = ''
+    let code = ''
+    let label = ''
+    let id = ''
+    let ip = ''
+    if (uri) {
+      const parsed = new URL(uri)
+      if (parsed.protocol !== 'dsh-peer:') return null
+      url = (parsed.searchParams.get('url') ?? '').trim()
+      code = (parsed.searchParams.get('code') ?? '').trim()
+      label = (parsed.searchParams.get('label') ?? '').trim()
+      id = (parsed.searchParams.get('id') ?? '').trim()
+      ip = (parsed.searchParams.get('ip') ?? parsed.searchParams.get('connectIp') ?? '').trim()
+    }
+    if (json) {
+      if (!url) url = String(json.url ?? json.baseUrl ?? json.gatewayUrl ?? '').trim()
+      if (!code) code = String(json.code ?? '').trim()
+      if (!label) label = String(json.label ?? '').trim()
+      if (!id) id = String(json.id ?? json.hostId ?? '').trim()
+      if (!ip) ip = String(json.ip ?? json.connectIp ?? '').trim()
+    }
+    if (!url || !code) return null
+    const gw = new URL(url)
+    const valid = gw.protocol === 'https:' || (gw.protocol === 'http:' && gw.hostname === '127.0.0.1' && Boolean(gw.port))
+    if (!valid) return null
+    return {
+      url: gw.origin,
+      label: label || id || gw.hostname.split('.')[0],
+      ip,
+    }
+  } catch {
+    return null
+  }
+}
+
+function PairingQrPanel({ pairInfo, remainingSec, pairBusy, copied, onRefresh, onCopy, onDownload, onClose, t }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid var(--dsw-alias-border-l1)' }}>
+      <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ background: '#fff', padding: 10, borderRadius: 10, lineHeight: 0, flexShrink: 0, opacity: remainingSec > 0 ? 1 : 0.35 }}>
+          <svg
+            width={180}
+            height={180}
+            viewBox={`0 0 ${pairInfo.svg.size} ${pairInfo.svg.size}`}
+            shapeRendering="crispEdges"
+            role="img"
+            aria-label={t('gatewayPairMobile')}
+          >
+            <rect width={pairInfo.svg.size} height={pairInfo.svg.size} fill="#ffffff" />
+            <path d={pairInfo.svg.path} fill="#000000" />
+          </svg>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 180, flex: 1 }}>
+          <strong style={{ fontSize: 13 }}>{pairInfo.label}</strong>
+          <span style={muted}>
+            {pairInfo.baseUrl}{pairInfo.connectIp ? ` (${pairInfo.connectIp})` : ''}
+          </span>
+          <span style={muted}>
+            {remainingSec > 0
+              ? t('gatewayPairHint').replace('{sec}', String(remainingSec))
+              : t('gatewayPairExpired')}
+          </span>
+          <div style={row}>
+            <button type="button" style={button} disabled={pairBusy} onClick={onRefresh}>
+              {t('gatewayPairRefresh')}
+            </button>
+            <button type="button" style={button} disabled={remainingSec <= 0} onClick={onCopy}>
+              {copied ? t('gatewayPairCopied') : t('gatewayPairCopy')}
+            </button>
+            <button type="button" style={button} disabled={remainingSec <= 0} onClick={onDownload}>
+              {t('gatewayPairDownload')}
+            </button>
+            <button type="button" style={button} onClick={onClose}>
+              {t('gatewayPairClose')}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function downloadPairingFile(pairInfo) {
+  if (!pairInfo?.uri) return
+  const safeId = String(pairInfo.hostId || 'dsh-host').replace(/[^A-Za-z0-9_-]+/g, '-')
+  downloadJsonFile(`${safeId}.dsh-pair.json`, {
+    version: 1,
+    uri: pairInfo.uri,
+    hostId: pairInfo.hostId,
+    label: pairInfo.label,
+    baseUrl: pairInfo.baseUrl,
+    ...(pairInfo.connectIp ? { connectIp: pairInfo.connectIp } : {}),
+    expiresAt: pairInfo.expiresAt,
+  })
+}
+
+function HostCard({ host, t, busy, onAction, onEdit, onCreatePairingQr }) {
   const state = t(`state_${host.state}`) === `state_${host.state}` ? host.state : t(`state_${host.state}`)
+  const [pairInfo, setPairInfo] = useState(null)
+  const [pairBusy, setPairBusy] = useState(false)
+  const [pairErr, setPairErr] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!pairInfo) return
+    const timer = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [pairInfo])
+
+  const generateQr = async () => {
+    if (!onCreatePairingQr || pairBusy) return
+    setPairBusy(true)
+    setPairErr('')
+    setCopied(false)
+    try {
+      const res = await onCreatePairingQr(host)
+      const svg = qrSvgPath(res.uri)
+      setNowMs(Date.now())
+      setPairInfo({ ...res, svg })
+    } catch (err) {
+      setPairErr(errorText(t, err?.code ?? err?.message))
+    } finally {
+      setPairBusy(false)
+    }
+  }
+
+  const copyUri = async () => {
+    if (!pairInfo?.uri) return
+    try {
+      await navigator.clipboard?.writeText(pairInfo.uri)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch { /* ignore clipboard denial */ }
+  }
+
+  const remainingSec = pairInfo ? Math.max(0, Math.ceil((pairInfo.expiresAt - nowMs) / 1000)) : 0
+
   return (
     <section style={card}>
       <div style={row}>
@@ -80,11 +226,10 @@ function HostCard({ host, t, busy, onAction, onEdit }) {
       </div>
       {host.kind === 'remote' && (
         <p style={muted}>
-          {host.alias} · 127.0.0.1:{host.localPort} → 127.0.0.1:{host.remotePort ?? '—'} · {host.launch}
+          {host.gatewayUrl || host.id}{host.connectIp ? ` · ${host.connectIp}` : ''}
         </p>
       )}
       {host.kind === 'local' && <p style={muted}>127.0.0.1:{host.localPort}</p>}
-      <p style={muted}>{host.helperReadable ? t('helperYes') : t('helperNo')}</p>
       {host.lastError && <p style={muted}>{errorText(t, host.lastError)}</p>}
       {host.kind === 'local' && (
         <div style={row}>
@@ -113,8 +258,213 @@ function HostCard({ host, t, busy, onAction, onEdit }) {
           >
             {t('restart')}
           </button>
+          {onCreatePairingQr && (
+            <button
+              type="button"
+              style={button}
+              disabled={busy || pairBusy || host.state !== 'connected'}
+              onClick={() => { void generateQr() }}
+            >
+              {pairInfo ? t('gatewayPairRefresh') : t('gatewayPairMobile')}
+            </button>
+          )}
           <button type="button" style={button} disabled={busy} onClick={() => onAction('remove', host)}>{t('remove')}</button>
         </div>
+      )}
+      {pairErr && <p style={muted}>{pairErr}</p>}
+      {pairInfo && (
+        <PairingQrPanel
+          pairInfo={pairInfo}
+          remainingSec={remainingSec}
+          pairBusy={pairBusy}
+          copied={copied}
+          onRefresh={() => { void generateQr() }}
+          onCopy={() => { void copyUri() }}
+          onDownload={() => downloadPairingFile(pairInfo)}
+          onClose={() => { setPairInfo(null); setPairErr('') }}
+          t={t}
+        />
+      )}
+    </section>
+  )
+}
+
+function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
+  const defaultPort = gateway?.defaultPort ?? 58942
+  const [form, setForm] = useState(() => ({
+    enabled: gateway?.enabled === true,
+    host: gateway?.host ?? '127.0.0.1',
+    port: gateway?.port ?? defaultPort,
+    tagRemoteWorkspaces: gateway?.tagRemoteWorkspaces !== false,
+  }))
+  const [dirty, setDirty] = useState(false)
+  const [pairInfo, setPairInfo] = useState(null)
+  const [pairBusy, setPairBusy] = useState(false)
+  const [pairErr, setPairErr] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!pairInfo) return
+    const timer = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [pairInfo])
+
+  useEffect(() => {
+    if (!gateway || dirty) return
+    setForm({
+      enabled: gateway.enabled === true,
+      host: gateway.host ?? '127.0.0.1',
+      port: gateway.port ?? defaultPort,
+      tagRemoteWorkspaces: gateway.tagRemoteWorkspaces !== false,
+    })
+  }, [gateway, dirty, defaultPort])
+
+  const stateKey = `gatewayState_${gateway?.state ?? 'stopped'}`
+  const stateLabel = t(stateKey) === stateKey ? (gateway?.state ?? 'stopped') : t(stateKey)
+  const listening = gateway?.state === 'listening'
+  const unavailable = gateway?.available === false
+  const proto = gateway?.protocol === 'https' ? 'https' : 'http'
+
+  const submit = async () => {
+    const ok = await onSave({
+      enabled: form.enabled,
+      host: String(form.host ?? '').trim() || '127.0.0.1',
+      port: Number(form.port),
+      tagRemoteWorkspaces: form.tagRemoteWorkspaces,
+    })
+    if (ok) setDirty(false)
+  }
+
+  const generateQr = async () => {
+    if (!onCreatePairingQr || pairBusy) return
+    setPairBusy(true)
+    setPairErr('')
+    setCopied(false)
+    try {
+      const res = await onCreatePairingQr()
+      const svg = qrSvgPath(res.uri)
+      setNowMs(Date.now())
+      setPairInfo({ ...res, svg })
+    } catch (err) {
+      setPairErr(errorText(t, err?.code ?? err?.message))
+    } finally {
+      setPairBusy(false)
+    }
+  }
+
+  const copyUri = async () => {
+    if (!pairInfo?.uri) return
+    try {
+      await navigator.clipboard?.writeText(pairInfo.uri)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch { /* ignore clipboard denial */ }
+  }
+
+  const remainingSec = pairInfo ? Math.max(0, Math.ceil((pairInfo.expiresAt - nowMs) / 1000)) : 0
+
+  return (
+    <section style={card}>
+      <div style={row}>
+        <span style={{
+          width: 8, height: 8, borderRadius: '50%',
+          background: listening ? 'var(--dsw-alias-success, #3c3)' : gateway?.state === 'error' ? 'var(--dsw-alias-danger, #e55)' : 'var(--dsw-alias-label-tertiary)',
+        }} />
+        <strong>{t('gatewayTitle')}</strong>
+        <span style={muted}>{stateLabel}</span>
+      </div>
+      <p style={muted}>{t('gatewayIntro')}</p>
+      {listening && gateway?.boundPort != null && (
+        <p style={muted}>{t('gatewayEndpoint')}: {proto}://{gateway.boundHost || gateway.host}:{gateway.boundPort}</p>
+      )}
+      {gateway?.lastError && <p style={muted}>{errorText(t, gateway.lastError)}</p>}
+      <label style={{ ...row, fontSize: 13 }}>
+        <input
+          type="checkbox"
+          disabled={busy || unavailable}
+          checked={form.enabled}
+          onChange={event => { setDirty(true); setForm({ ...form, enabled: event.target.checked }) }}
+        />
+        <span>{t('gatewayEnabled')}</span>
+      </label>
+      <div style={row}>
+        <label style={muted}>
+          {t('gatewayHost')}
+          <input
+            style={{ ...input, marginLeft: 8, width: 150 }}
+            disabled={busy || unavailable}
+            value={form.host}
+            placeholder="127.0.0.1"
+            onChange={event => { setDirty(true); setForm({ ...form, host: event.target.value }) }}
+          />
+        </label>
+        <label style={muted}>
+          {t('gatewayPort')}
+          <input
+            style={{ ...input, marginLeft: 8, width: 88 }}
+            type="number"
+            min={1024}
+            max={65535}
+            disabled={busy || unavailable}
+            value={form.port}
+            onChange={event => { setDirty(true); setForm({ ...form, port: event.target.value === '' ? '' : Number(event.target.value) }) }}
+          />
+        </label>
+        {Number(form.port) !== defaultPort && (
+          <button
+            type="button"
+            style={button}
+            disabled={busy || unavailable}
+            onClick={() => { setDirty(true); setForm({ ...form, port: defaultPort }) }}
+          >
+            {t('gatewayDefaultPort')}
+          </button>
+        )}
+      </div>
+      <p style={muted}>{t('gatewayHostHint')}</p>
+      <label style={{ ...row, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
+        <input
+          type="checkbox"
+          disabled={busy || unavailable}
+          checked={form.tagRemoteWorkspaces}
+          onChange={event => { setDirty(true); setForm({ ...form, tagRemoteWorkspaces: event.target.checked }) }}
+        />
+        <span>{t('gatewayTagWorkspaces')}</span>
+      </label>
+      <div style={row}>
+        <button
+          type="button"
+          style={button}
+          disabled={busy || unavailable}
+          onClick={() => { void submit() }}
+        >
+          {t('gatewayApply')}
+        </button>
+        {listening && onCreatePairingQr && (
+          <button
+            type="button"
+            style={button}
+            disabled={busy || pairBusy}
+            onClick={() => { void generateQr() }}
+          >
+            {pairInfo ? t('gatewayPairRefresh') : t('gatewayPairMobile')}
+          </button>
+        )}
+      </div>
+      {pairErr && <p style={muted}>{pairErr}</p>}
+      {pairInfo && (
+        <PairingQrPanel
+          pairInfo={pairInfo}
+          remainingSec={remainingSec}
+          pairBusy={pairBusy}
+          copied={copied}
+          onRefresh={() => { void generateQr() }}
+          onCopy={() => { void copyUri() }}
+          onDownload={() => downloadPairingFile(pairInfo)}
+          onClose={() => { setPairInfo(null); setPairErr('') }}
+          t={t}
+        />
       )}
     </section>
   )
@@ -125,9 +475,10 @@ export function RemoteHostsSection({ hostsApi, t }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
-  const [aliases, setAliases] = useState([])
   const [draft, setDraft] = useState(null)
   const [editingId, setEditingId] = useState(null)
+  const [fileError, setFileError] = useState('')
+  const fileInputRef = useRef(null)
   const requests = useRef({ live: true, generation: 0, refreshing: false, mutating: false, exporting: false })
 
   const refresh = useCallback(async () => {
@@ -149,7 +500,6 @@ export function RemoteHostsSection({ hostsApi, t }) {
   }, [hostsApi, t])
 
   useEffect(() => {
-// Public change history: docs/PUBLIC-CHANGES.md
     const releaseInventory = hostsApi.mountStatusView?.()
     requests.current.live = true
     void refresh()
@@ -226,46 +576,87 @@ export function RemoteHostsSection({ hostsApi, t }) {
     }
   }
 
-  const openAdd = async () => {
-    const state = requests.current
-    if (!state.live || state.mutating) return
-    const generation = state.generation
-    try {
-      const listed = await hostsApi.call('discoverAliases')
-      if (!state.live || generation !== state.generation) return
-      setAliases(listed.aliases ?? [])
-      setEditingId(null)
-      setDraft({
-        alias: listed.aliases?.[0] ?? '',
-        label: listed.aliases?.[0] ?? '',
-        localPort: data?.suggestedLocalPort ?? 33080,
-        remotePort: 3080,
-        launch: 'none',
-      })
-      setError('')
-    } catch (reason) {
-      if (!state.live || generation !== state.generation) return
-      setError(errorText(t, reason.code ?? reason.message))
-    }
+  const openAdd = () => {
+    setEditingId(null)
+    setFileError('')
+    setError('')
+    setDraft({
+      pairingUri: '',
+      label: '',
+    })
   }
 
   const openEdit = host => {
     setEditingId(host.id)
+    setFileError('')
+    setError('')
     setDraft({
-      alias: host.alias,
-      label: host.label,
-      localPort: host.localPort,
-      remotePort: host.remotePort ?? 3080,
-      launch: host.launch,
-      enabled: host.enabled,
+      label: host.label ?? '',
+      gatewayUrl: host.gatewayUrl ?? '',
+      connectIp: host.connectIp ?? '',
+      enabled: host.enabled !== false,
     })
   }
 
+  const onPairingTextChange = value => {
+    setFileError('')
+    const preview = previewPairingInput(value)
+    setDraft(prev => ({
+      ...prev,
+      pairingUri: value,
+      label: prev?.label ? prev.label : (preview?.label ?? ''),
+    }))
+  }
+
+  const onImportPairingFile = async event => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    try {
+      const text = (await file.text()).trim()
+      const preview = previewPairingInput(text)
+      if (!preview) {
+        setFileError(t('pairingFileInvalid'))
+        return
+      }
+      let normalizedUri = text
+      if (text.startsWith('{')) {
+        const parsed = JSON.parse(text)
+        if (typeof parsed?.uri === 'string' && parsed.uri.trim()) normalizedUri = parsed.uri.trim()
+      }
+      setFileError('')
+      setDraft(prev => ({
+        ...prev,
+        pairingUri: normalizedUri,
+        label: prev?.label ? prev.label : preview.label,
+      }))
+    } catch {
+      setFileError(t('pairingFileInvalid'))
+    }
+  }
+
   const saveDraft = async () => {
-    if (!draft || (editingId === null && !draft.alias)) return
-    const endpoint = editingId === null ? 'add' : 'update'
-    const payload = editingId === null ? draft : { ...draft, hostId: editingId }
-    if (await run(endpoint, payload)) {
+    if (!draft) return
+    if (editingId === null) {
+      const pairingUri = String(draft.pairingUri ?? '').trim()
+      if (!pairingUri) return
+      const payload = { pairingUri }
+      const label = String(draft.label ?? '').trim()
+      if (label) payload.label = label
+      if (await run('add', payload)) {
+        setDraft(null)
+        setFileError('')
+      }
+      return
+    }
+    const payload = {
+      hostId: editingId,
+      label: String(draft.label ?? '').trim(),
+      gatewayUrl: String(draft.gatewayUrl ?? '').trim(),
+      connectIp: String(draft.connectIp ?? '').trim(),
+      enabled: draft.enabled !== false,
+    }
+    if (await run('update', payload)) {
       setDraft(null)
       setEditingId(null)
     }
@@ -285,7 +676,7 @@ export function RemoteHostsSection({ hostsApi, t }) {
     try {
       const serverDiagnostics = await hostsApi.call('exportDiagnostics', {})
       if (!state.live) return
-      downloadDiagnostics({ ...serverDiagnostics, browser: browserDiagnosticsSnapshot() })
+      downloadJsonFile('dsh-remote-diagnostics.json', { ...serverDiagnostics, browser: browserDiagnosticsSnapshot() })
       setError('')
     } catch (reason) {
       if (!state.live) return
@@ -297,6 +688,7 @@ export function RemoteHostsSection({ hostsApi, t }) {
   }
 
   const pageBusy = busy || exportBusy
+  const addPreview = draft && editingId === null ? previewPairingInput(draft.pairingUri) : null
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 640, color: 'var(--dsw-alias-label-primary)' }}>
@@ -313,44 +705,135 @@ export function RemoteHostsSection({ hostsApi, t }) {
       </button>
       {error && <p style={muted}>{error}</p>}
       {(data?.hosts ?? []).map(host => (
-        <HostCard key={host.id} host={host} t={t} busy={pageBusy} onAction={onAction} onEdit={openEdit} />
+        <HostCard
+          key={host.id}
+          host={host}
+          t={t}
+          busy={pageBusy}
+          onAction={onAction}
+          onEdit={openEdit}
+          onCreatePairingQr={host.kind === 'remote' ? target => hostsApi.call('createPairingQr', { hostId: target.id }) : undefined}
+        />
       ))}
+      {data?.standardGateway && (
+        <StandardGatewayCard
+          gateway={data.standardGateway}
+          t={t}
+          busy={pageBusy}
+          onSave={payload => run('updateStandardGateway', payload)}
+          onCreatePairingQr={() => hostsApi.call('createPairingQr', {})}
+        />
+      )}
       {draft ? (
         <section style={card}>
           <strong>{editingId === null ? t('add') : t('edit')}</strong>
-          {editingId === null && aliases.length === 0 ? <p style={muted}>{t('emptyAliases')}</p> : (
+          {editingId === null ? (
             <>
-              {editingId === null ? (
-                <label style={muted}>{t('alias')}
-                  <select style={{ ...input, marginLeft: 8 }} value={draft.alias} onChange={event => setDraft({ ...draft, alias: event.target.value, label: draft.label || event.target.value })}>
-                    {aliases.map(alias => <option key={alias} value={alias} style={optionStyle}>{alias}</option>)}
-                  </select>
-                </label>
-              ) : <p style={muted}>{t('alias')}: {draft.alias}</p>}
-              <label style={muted}>{t('label')}
-                <input style={{ ...input, marginLeft: 8 }} value={draft.label} onChange={event => setDraft({ ...draft, label: event.target.value })} />
+              <p style={muted}>{t('addHint')}</p>
+              <div style={row}>
+                <button
+                  type="button"
+                  style={button}
+                  disabled={pageBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {t('pairingImportFile')}
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,.dsh-pair.json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={event => { void onImportPairingFile(event) }}
+                />
+              </div>
+              <label style={{ ...muted, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span>{t('pairingInput')}</span>
+                <textarea
+                  style={{ ...input, width: '100%', boxSizing: 'border-box', minHeight: 62, resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }}
+                  disabled={pageBusy}
+                  placeholder={t('pairingPlaceholder')}
+                  value={draft.pairingUri}
+                  onChange={event => onPairingTextChange(event.target.value)}
+                />
               </label>
-              <label style={muted}>{t('localPort')}
-                <input style={{ ...input, marginLeft: 8, width: 80 }} type="number" value={draft.localPort} onChange={event => setDraft({ ...draft, localPort: Number(event.target.value) })} />
+              {fileError && <p style={muted}>{fileError}</p>}
+              {addPreview && (
+                <p style={muted}>
+                  {t('pairingPreview').replace('{label}', addPreview.label).replace('{url}', addPreview.url)}
+                  {addPreview.ip ? ` (${addPreview.ip})` : ''}
+                </p>
+              )}
+              <label style={muted}>
+                {t('labelOptional')}
+                <input
+                  style={{ ...input, marginLeft: 8, width: 220 }}
+                  disabled={pageBusy}
+                  value={draft.label}
+                  onChange={event => setDraft({ ...draft, label: event.target.value })}
+                />
               </label>
-              <label style={muted}>{t('remotePort')}
-                <input style={{ ...input, marginLeft: 8, width: 80 }} type="number" value={draft.remotePort} onChange={event => setDraft({ ...draft, remotePort: Number(event.target.value) })} />
+            </>
+          ) : (
+            <>
+              <label style={muted}>
+                {t('label')}
+                <input
+                  style={{ ...input, marginLeft: 8, width: 220 }}
+                  disabled={pageBusy}
+                  value={draft.label}
+                  onChange={event => setDraft({ ...draft, label: event.target.value })}
+                />
               </label>
-              <label style={muted}>{t('launch')}
-                <select style={{ ...input, marginLeft: 8 }} value={draft.launch} onChange={event => setDraft({ ...draft, launch: event.target.value })}>
-                  <option value="none" style={optionStyle}>{t('launchNone')}</option>
-                  <option value="systemd-user" style={optionStyle}>{t('launchSystemd')}</option>
-                </select>
+              <label style={muted}>
+                {t('gatewayUrl')}
+                <input
+                  style={{ ...input, marginLeft: 8, width: 320 }}
+                  disabled={pageBusy}
+                  value={draft.gatewayUrl}
+                  placeholder="https://host.tailnet.ts.net:58942"
+                  onChange={event => setDraft({ ...draft, gatewayUrl: event.target.value })}
+                />
+              </label>
+              <label style={muted}>
+                {t('connectIp')}
+                <input
+                  style={{ ...input, marginLeft: 8, width: 200 }}
+                  disabled={pageBusy}
+                  value={draft.connectIp}
+                  placeholder={t('connectIpPlaceholder')}
+                  onChange={event => setDraft({ ...draft, connectIp: event.target.value })}
+                />
+              </label>
+              <label style={{ ...row, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  disabled={pageBusy}
+                  checked={draft.enabled}
+                  onChange={event => setDraft({ ...draft, enabled: event.target.checked })}
+                />
+                <span>{t('enabled')}</span>
               </label>
             </>
           )}
           <div style={row}>
-            <button type="button" style={button} disabled={pageBusy || (editingId === null && !draft.alias)} onClick={() => { void saveDraft() }}>{t('save')}</button>
-            <button type="button" style={button} disabled={pageBusy} onClick={() => { setDraft(null); setEditingId(null) }}>{t('cancel')}</button>
+            <button
+              type="button"
+              style={button}
+              disabled={pageBusy || (editingId === null ? !addPreview : !String(draft.gatewayUrl ?? '').trim())}
+              onClick={() => { void saveDraft() }}
+            >
+              {editingId === null ? t('addSubmit') : t('save')}
+            </button>
+            <button type="button" style={button} disabled={pageBusy} onClick={() => { setDraft(null); setEditingId(null); setFileError('') }}>
+              {t('cancel')}
+            </button>
           </div>
         </section>
       ) : (
-        <button type="button" disabled={pageBusy} style={{ ...button, alignSelf: 'flex-start' }} onClick={() => { void openAdd() }}>{t('add')}</button>
+        <button type="button" disabled={pageBusy} style={{ ...button, alignSelf: 'flex-start' }} onClick={openAdd}>
+          {t('add')}
+        </button>
       )}
     </div>
   )

@@ -25,16 +25,55 @@ function resolveOwnerRoute(sessionId) {
     throw new TypeError('sessionId is invalid')
   }
   const parts = sessionId.split('.')
-  const composite = parts.length === 3 && parts[0] === 'rh1'
-  const hostToken = composite ? parts[1] : undefined
-  const rawSessionId = composite ? decodePart(parts[2]) : sessionId
-  if (composite) decodePart(hostToken)
+  const legacyComposite = parts.length === 3 && parts[0] === 'rh1'
+  let composite = legacyComposite
+  let hostToken
+  let hostId
+  let rawSessionId = sessionId
+  let readableSep = '__'
+  if (legacyComposite) {
+    hostToken = parts[1]
+    hostId = decodePart(hostToken)
+    rawSessionId = decodePart(parts[2])
+  } else if (sessionId.includes('__')) {
+    const dunder = sessionId.indexOf('__')
+    if (dunder <= 0 || dunder >= sessionId.length - 2 || sessionId.indexOf('__', dunder + 2) !== -1) {
+      throw new Error('invalid composite session id')
+    }
+    const candidateHost = sessionId.slice(dunder + 2)
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(candidateHost) || candidateHost.includes('__')) {
+      throw new Error('invalid composite session id')
+    }
+    rawSessionId = sessionId.slice(0, dunder)
+    hostId = candidateHost
+    readableSep = '__'
+    if (hostId !== 'local') {
+      composite = true
+      hostToken = encodePart(hostId)
+    }
+  } else if (sessionId.includes('@')) {
+    const at = sessionId.indexOf('@')
+    if (at <= 0 || at >= sessionId.length - 1 || sessionId.indexOf('@', at + 1) !== -1) {
+      throw new Error('invalid composite session id')
+    }
+    const candidateHost = sessionId.slice(at + 1)
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(candidateHost)) {
+      throw new Error('invalid composite session id')
+    }
+    rawSessionId = sessionId.slice(0, at)
+    hostId = candidateHost
+    readableSep = '@'
+    if (hostId !== 'local') {
+      composite = true
+      hostToken = encodePart(hostId)
+    }
+  }
   const base = composite ? `/remote-runtime/${hostToken}/api/session-share/v1` : '/api/session-share/v1'
   const route = {
     kind: composite ? 'remote' : 'local',
     scopeKey: composite ? `remote:${hostToken}` : 'local',
     rawSessionId,
-    mapSessionId: raw => composite ? `rh1.${hostToken}.${encodePart(raw)}` : raw,
+    mapSessionId: raw => !composite ? raw : legacyComposite ? `rh1.${hostToken}.${encodePart(raw)}` : `${raw}${readableSep}${hostId}`,
     async request(path, init) {
       if (typeof path !== 'string' || !/^\/shares(?:\/[A-Za-z0-9_-]{1,128}(?:\/revoke)?)?$/.test(path)) throw new TypeError('owner API path is invalid')
       const response = await fetch(`${base}${path}`, {

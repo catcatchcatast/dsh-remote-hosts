@@ -3,8 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { normalizeRuntimeVersion } from 'dsh-runtime-interface'
-import { validateTarget } from '../rc1-host-carriers/index.js'
-// Public change history: docs/PUBLIC-CHANGES.md
+import { isGatewayTarget, validateTarget } from '../rc1-host-carriers/index.js'
 
 export function resolveDshHome(env = process.env) {
   const configured = typeof env?.DSH_HOME === 'string' ? env.DSH_HOME.trim() : ''
@@ -12,9 +11,6 @@ export function resolveDshHome(env = process.env) {
 }
 
 export function storePath(home, env = process.env) {
-  // An explicit home preserves the original public helper semantics. The
-  // no-argument path follows the official DSH_HOME profile root so isolated
-  // candidate launchers do not reuse the controlling user's targets file.
   const root = home === undefined ? resolveDshHome(env) : join(home, '.dsh')
   return join(root, 'plugins', 'remote-hosts', 'targets.json')
 }
@@ -26,12 +22,11 @@ function asTarget(value) {
   const target = validateTarget({
     id: value.id,
     label: typeof value.label === 'string' && value.label.trim() ? value.label.trim() : value.id,
-    alias: value.alias,
-    configFile: value.configFile,
-    localPort: value.localPort,
-    remotePort: value.remotePort,
-    ...(value.runtime === undefined ? {} : { runtime: value.runtime }),
-    launch: value.launch === 'systemd-user' ? 'systemd-user' : 'none',
+    transport: 'gateway',
+    gatewayUrl: value.gatewayUrl,
+    ...(value.connectIp === undefined ? {} : { connectIp: value.connectIp }),
+    tokenFile: value.tokenFile,
+    ...(value.runtime === 'desktop' ? { runtime: 'desktop' } : {}),
   })
   return { ...target, ...(upstreamVersion === undefined ? {} : { upstreamVersion }), enabled: value.enabled !== false }
 }
@@ -40,32 +35,65 @@ export function mergeTargets(seed, ui, removed = []) {
   const skip = new Set(removed)
   const merged = new Map()
   for (const item of seed ?? []) {
-    if (!skip.has(item.id)) merged.set(item.id, asTarget(item))
+    if (skip.has(item?.id) || !isGatewayTarget(item)) continue
+    merged.set(item.id, asTarget(item))
   }
   for (const item of ui ?? []) {
-    if (skip.has(item.id)) continue
+    if (skip.has(item?.id) || !isGatewayTarget(item)) continue
     const inherited = merged.get(item.id)
     merged.set(item.id, asTarget(inherited === undefined ? item : { ...inherited, ...item }))
   }
   const ids = new Set(['local'])
-  const ports = new Set()
   const list = []
   for (const target of merged.values()) {
-    if (ids.has(target.id) || ports.has(target.localPort)) throw new Error('DUPLICATE_HOST_TARGET')
+    if (ids.has(target.id)) throw new Error('DUPLICATE_HOST_TARGET')
     ids.add(target.id)
-    ports.add(target.localPort)
     list.push(target)
   }
   return list
+}
+
+export const DEFAULT_STANDARD_GATEWAY_HOST = '127.0.0.1'
+export const DEFAULT_STANDARD_GATEWAY_PORT = 58942
+
+export function normalizeStandardGatewayState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const host = typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : DEFAULT_STANDARD_GATEWAY_HOST
+  if (host.length > 255 || /[\s/\\?#]/.test(host)) throw new Error('GATEWAY_HOST_INVALID')
+  const port = raw.port === undefined || raw.port === null || raw.port === ''
+    ? DEFAULT_STANDARD_GATEWAY_PORT
+    : Number(raw.port)
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('GATEWAY_PORT_INVALID')
+  const tlsCertFile = typeof raw.tlsCertFile === 'string' && raw.tlsCertFile.trim() ? raw.tlsCertFile.trim() : undefined
+  const tlsKeyFile = typeof raw.tlsKeyFile === 'string' && raw.tlsKeyFile.trim() ? raw.tlsKeyFile.trim() : undefined
+  const requireTailscale = raw.requireTailscale === true
+  const allowedNodes = Array.isArray(raw.allowedNodes)
+    ? raw.allowedNodes.map(v => typeof v === 'string' ? v.trim() : '').filter(Boolean)
+    : undefined
+  const authFile = typeof raw.authFile === 'string' && raw.authFile.trim() ? raw.authFile.trim() : undefined
+  return {
+    enabled: raw.enabled === true,
+    host,
+    port,
+    tagRemoteWorkspaces: raw.tagRemoteWorkspaces !== false,
+    ...(tlsCertFile ? { tlsCertFile } : {}),
+    ...(tlsKeyFile ? { tlsKeyFile } : {}),
+    ...(requireTailscale ? { requireTailscale: true } : {}),
+    ...(allowedNodes && allowedNodes.length > 0 ? { allowedNodes } : {}),
+    ...(authFile ? { authFile } : {}),
+  }
 }
 
 export async function loadUiState(path) {
   try {
     const raw = JSON.parse(await readFile(path, 'utf8'))
     if (!raw || raw.version !== 1) return { targets: [], removed: [] }
+    let standardGateway
+    try { standardGateway = normalizeStandardGatewayState(raw.standardGateway) } catch { standardGateway = undefined }
     return {
       targets: Array.isArray(raw.targets) ? raw.targets : [],
       removed: Array.isArray(raw.removed) ? raw.removed.filter(id => typeof id === 'string') : [],
+      ...(standardGateway === undefined ? {} : { standardGateway }),
     }
   } catch (error) {
     if (error && error.code === 'ENOENT') return { targets: [], removed: [] }
@@ -73,10 +101,15 @@ export async function loadUiState(path) {
   }
 }
 
-export async function saveUiState(path, targets, removed = []) {
-  const body = `${JSON.stringify({ version: 1, targets, removed: [...removed] }, null, 2)}\n`
+export async function saveUiState(path, targets, removed = [], standardGateway = undefined) {
+  const payload = {
+    version: 1,
+    targets,
+    removed: [...removed],
+    ...(standardGateway === undefined ? {} : { standardGateway: normalizeStandardGatewayState(standardGateway) }),
+  }
   await mkdir(dirname(path), { recursive: true })
-  const tmp = `${path}.${process.pid}.tmp`
-  await writeFile(tmp, body, { encoding: 'utf8' })
-  await rename(tmp, path)
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temporary, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 })
+  await rename(temporary, path)
 }

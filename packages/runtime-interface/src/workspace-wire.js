@@ -88,7 +88,7 @@ export function workspaceIdentityReferences(endpoint, request) {
 export function mapWorkspaceRequest(endpoint, request, hostId, codec) {
   const result = { ...request }
   for (const { value, path } of workspaceIdentityReferences(endpoint, request)) {
-    if (!value.startsWith('rh1.')) continue
+    if (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@')) continue
     const decoded = codec.decodeCompositeId(value)
     if (decoded.hostId !== hostId) invalid('Workspace request crosses host identity')
     result[path.split('.').at(-1)] = decoded.rawId
