@@ -289,15 +289,21 @@ function HostCard({ host, t, busy, onAction, onEdit, onCreatePairingQr }) {
   )
 }
 
+function defaultGatewayHost(gateway) {
+  const saved = typeof gateway?.host === 'string' ? gateway.host.trim() : ''
+  if (saved && (gateway?.enabled === true || saved !== '127.0.0.1')) return saved
+  return gateway?.tailscaleIp || saved || '127.0.0.1'
+}
+
 function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
   const defaultPort = gateway?.defaultPort ?? 58942
   const [form, setForm] = useState(() => ({
     enabled: gateway?.enabled === true,
-    host: gateway?.host ?? '127.0.0.1',
+    host: defaultGatewayHost(gateway),
     port: gateway?.port ?? defaultPort,
-    tagRemoteWorkspaces: gateway?.tagRemoteWorkspaces !== false,
   }))
   const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [pairInfo, setPairInfo] = useState(null)
   const [pairBusy, setPairBusy] = useState(false)
   const [pairErr, setPairErr] = useState('')
@@ -314,9 +320,8 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
     if (!gateway || dirty) return
     setForm({
       enabled: gateway.enabled === true,
-      host: gateway.host ?? '127.0.0.1',
+      host: defaultGatewayHost(gateway),
       port: gateway.port ?? defaultPort,
-      tagRemoteWorkspaces: gateway.tagRemoteWorkspaces !== false,
     })
   }, [gateway, dirty, defaultPort])
 
@@ -327,13 +332,26 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
   const proto = gateway?.protocol === 'https' ? 'https' : 'http'
 
   const submit = async () => {
-    const ok = await onSave({
-      enabled: form.enabled,
-      host: String(form.host ?? '').trim() || '127.0.0.1',
-      port: Number(form.port),
-      tagRemoteWorkspaces: form.tagRemoteWorkspaces,
-    })
-    if (ok) setDirty(false)
+    setPairInfo(null)
+    setPairErr('')
+    setSaving(true)
+    try {
+      const hostValue = String(form.host ?? '').trim() || gateway?.tailscaleIp || '127.0.0.1'
+      const ok = await onSave({
+        enabled: form.enabled,
+        host: hostValue,
+        port: Number(form.port),
+        tagRemoteWorkspaces: true,
+      })
+      if (ok) {
+        setDirty(false)
+        if (form.enabled && onCreatePairingQr) {
+          await generateQr()
+        }
+      }
+    } finally {
+      setSaving(false)
+    }
   }
 
   const generateQr = async () => {
@@ -374,9 +392,19 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
         <strong>{t('gatewayTitle')}</strong>
         <span style={muted}>{stateLabel}</span>
       </div>
-      <p style={muted}>{t('gatewayIntro')}</p>
       {listening && gateway?.boundPort != null && (
-        <p style={muted}>{t('gatewayEndpoint')}: {proto}://{gateway.boundHost || gateway.host}:{gateway.boundPort}</p>
+        <p style={muted}>
+          {t('gatewayEndpoint')}: {proto}://{gateway.tailscaleDns || gateway.boundHost || gateway.host}:{gateway.boundPort}
+          {gateway.boundHost && gateway.tailscaleDns && gateway.boundHost !== gateway.tailscaleDns ? ` (${gateway.boundHost})` : ''}
+        </p>
+      )}
+      {listening && gateway?.tlsReady && gateway?.selfTestOk && (
+        <p style={{ ...muted, color: gateway.firewallStatus === 'needs-permission' ? 'var(--dsw-alias-warning, #d97706)' : 'var(--dsw-alias-success, #3c3)' }}>
+          {gateway.firewallStatus === 'needs-permission'
+            ? t('gatewayReadyFirewallWarn').replace('{port}', String(gateway.boundPort ?? gateway.port))
+            : t('gatewayReadySummary')}
+          {gateway.cleanedCount > 0 ? ` · ${t('gatewayCleanedSummary').replace('{count}', String(gateway.cleanedCount))}` : ''}
+        </p>
       )}
       {gateway?.lastError && <p style={muted}>{errorText(t, gateway.lastError)}</p>}
       <label style={{ ...row, fontSize: 13 }}>
@@ -384,7 +412,12 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
           type="checkbox"
           disabled={busy || unavailable}
           checked={form.enabled}
-          onChange={event => { setDirty(true); setForm({ ...form, enabled: event.target.checked }) }}
+          onChange={event => {
+            const nextEnabled = event.target.checked
+            const shouldAutoHost = nextEnabled && gateway?.tailscaleIp && (!String(form.host ?? '').trim() || String(form.host ?? '').trim() === '127.0.0.1')
+            setDirty(true)
+            setForm({ ...form, enabled: nextEnabled, ...(shouldAutoHost ? { host: gateway.tailscaleIp } : {}) })
+          }}
         />
         <span>{t('gatewayEnabled')}</span>
       </label>
@@ -395,10 +428,20 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
             style={{ ...input, marginLeft: 8, width: 150 }}
             disabled={busy || unavailable}
             value={form.host}
-            placeholder="127.0.0.1"
+            placeholder={gateway?.tailscaleIp || '127.0.0.1'}
             onChange={event => { setDirty(true); setForm({ ...form, host: event.target.value }) }}
           />
         </label>
+        {gateway?.tailscaleIp && String(form.host ?? '').trim() !== gateway.tailscaleIp && (
+          <button
+            type="button"
+            style={button}
+            disabled={busy || unavailable}
+            onClick={() => { setDirty(true); setForm({ ...form, host: gateway.tailscaleIp }) }}
+          >
+            {t('gatewayUseTailscaleIp').replace('{ip}', gateway.tailscaleIp)}
+          </button>
+        )}
         <label style={muted}>
           {t('gatewayPort')}
           <input
@@ -422,16 +465,6 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
           </button>
         )}
       </div>
-      <p style={muted}>{t('gatewayHostHint')}</p>
-      <label style={{ ...row, fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' }}>
-        <input
-          type="checkbox"
-          disabled={busy || unavailable}
-          checked={form.tagRemoteWorkspaces}
-          onChange={event => { setDirty(true); setForm({ ...form, tagRemoteWorkspaces: event.target.checked }) }}
-        />
-        <span>{t('gatewayTagWorkspaces')}</span>
-      </label>
       <div style={row}>
         <button
           type="button"
@@ -439,7 +472,7 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
           disabled={busy || unavailable}
           onClick={() => { void submit() }}
         >
-          {t('gatewayApply')}
+          {saving ? t('gatewayApplying') : t('gatewayApply')}
         </button>
         {listening && onCreatePairingQr && (
           <button

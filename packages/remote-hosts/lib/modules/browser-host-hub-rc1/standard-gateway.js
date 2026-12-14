@@ -851,6 +851,16 @@ export function createStandardGateway(options = {}) {
     ? https.createServer({ cert: tlsCreds.cert, key: tlsCreds.key, minVersion: 'TLSv1.2' }, requestListener)
     : http.createServer(requestListener)
 
+  const openSockets = new Set()
+  server.on('connection', sock => {
+    openSockets.add(sock)
+    sock.once('close', () => openSockets.delete(sock))
+  })
+  server.on('secureConnection', sock => {
+    openSockets.add(sock)
+    sock.once('close', () => openSockets.delete(sock))
+  })
+
   const stopTlsWatch = tlsEnabled ? watchTlsContext(server, { certFile: tlsCertFile, keyFile: tlsKeyFile }) : null
 
   server.on('upgrade', async (request, socket, head) => {
@@ -936,13 +946,30 @@ export function createStandardGateway(options = {}) {
       closed = true
       try { stopTlsWatch?.() } catch {}
       for (const client of webSocketServer.clients) {
-        try { client.close(1001, 'service stopped') } catch {}
+        try { client.terminate() } catch {}
       }
       try { webSocketServer.close() } catch {}
       return new Promise(resolve => {
-        if (!server.listening) { resolve(); return }
-        server.close(() => resolve())
+        let done = false
+        const finish = () => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(finish, 1500)
+        timer.unref?.()
+        if (!server.listening) {
+          for (const sock of openSockets) { try { sock.destroy() } catch {} }
+          openSockets.clear()
+          finish()
+          return
+        }
+        server.close(() => finish())
+        try { server.closeIdleConnections?.() } catch {}
         try { server.closeAllConnections?.() } catch {}
+        for (const sock of openSockets) { try { sock.destroy() } catch {} }
+        openSockets.clear()
       })
     },
   }
@@ -1016,7 +1043,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     state = 'stopped'
   }
 
-  async function applyInternal(next, { allowZeroPort = false } = {}) {
+  async function applyInternal(next, { allowZeroPort = false, forceRebind = false } = {}) {
     if (disposed) throw new Error('GATEWAY_UNAVAILABLE')
     const enabled = next?.enabled === true
     const host = validateStandardGatewayHost(next?.host ?? desired.host ?? DEFAULT_STANDARD_GATEWAY_HOST)
@@ -1028,6 +1055,8 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     const allowedNodes = next?.allowedNodes !== undefined ? normalizeAllowedNodes(next.allowedNodes) : desired.allowedNodes
     const authFile = next?.authFile !== undefined ? normalizeOptionalPath(next.authFile) : desired.authFile
 
+    try { active?.authStore?.clearPairingCodes?.() } catch {}
+
     if (!enabled) {
       await stopActive()
       desired = { enabled: false, host, port, tagRemoteWorkspaces, tlsCertFile, tlsKeyFile, requireTailscale, allowedNodes, authFile }
@@ -1036,7 +1065,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     }
     if (!upstreamOrigin) throw new Error('GATEWAY_UNAVAILABLE')
 
-    const sameRunning = active && state === 'listening'
+    const sameRunning = !forceRebind && active && state === 'listening'
       && desired.enabled === true
       && desired.host === host
       && desired.port === port
@@ -1141,6 +1170,9 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     createPairingCode(opts) {
       if (!active?.authStore) throw new Error('GATEWAY_UNAVAILABLE')
       return active.authStore.createPairingCode(opts)
+    },
+    clearPairingCodes() {
+      return active?.authStore?.clearPairingCodes?.() ?? 0
     },
     applyConfig(next, opts) {
       return enqueue(() => applyInternal(next, opts))

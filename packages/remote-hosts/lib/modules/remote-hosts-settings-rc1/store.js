@@ -102,9 +102,12 @@ export async function loadUiState(path) {
 }
 
 export async function saveUiState(path, targets, removed = [], standardGateway = undefined) {
+  const cleanTargets = (Array.isArray(targets) ? targets : [])
+    .filter(item => isGatewayTarget(item))
+    .map(item => asTarget(item))
   const payload = {
     version: 1,
-    targets,
+    targets: cleanTargets,
     removed: [...removed],
     ...(standardGateway === undefined ? {} : { standardGateway: normalizeStandardGatewayState(standardGateway) }),
   }

@@ -2,7 +2,7 @@
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 // Public change history: docs/PUBLIC-CHANGES.md
-import { editTurnMethods, sessionAccountPath } from 'dsh-runtime-interface/http-carrier'
+import { editTurnMethods, sessionRewindMethods, sessionAccountPath } from 'dsh-runtime-interface/http-carrier'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { createWorkspaceFileReader, cachedWorkspaceResponse, convertPreviewOffice } from 'dsh-runtime-interface'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -13,9 +13,11 @@ const SIDEBAR_API_METHODS = new Set(['session.cwd', 'fs.tree', 'fs.search', 'fs.
 const MAX_SIDEBAR_JSON_BYTES = 1024 * 1024
 const MAX_EDIT_JSON_BYTES = 64 * 1024 * 1024 // dsh-edit-turn sends attachment data in the edit JSON.
 
+const pluginSessionMethods = Object.freeze({ ...editTurnMethods, ...sessionRewindMethods })
+
 export const fileProxyRouteKind = path => {
   if (path === sessionAccountPath) return 'json'
-  if (editTurnMethods[path]) return editTurnMethods[path] === 'POST' ? 'json' : 'query-file'
+  if (pluginSessionMethods[path]) return pluginSessionMethods[path] === 'POST' ? 'json' : 'query-file'
   if (path === '/api/upload' || path.startsWith('/api/upload/v2/') || path.startsWith('/api/file-browser/v1/')) return 'header'
   if (SIDEBAR_API_METHODS.has(path.slice('/sidebar/api/'.length)) && path.startsWith('/sidebar/api/')) return 'json'
   if (path === '/sidebar/upload' || path === NATIVE_FILE_UPLOAD_PATH) return 'query-upload'
@@ -64,7 +66,7 @@ export function createFileProxyHandler(connection, perHost, decodeId, prefix = F
     try {
       const url = new URL(request.url, 'http://127.0.0.1')
       const route = prefix ? url.pathname.slice(prefix.length) : url.pathname
-      const editMethod = editTurnMethods[route]
+      const editMethod = pluginSessionMethods[route]
       const accountLookup = route === sessionAccountPath
       if (request.__dshGatewayAuthorized !== true) {
         const rejected = editMethod || accountLookup || route === NATIVE_FILE_UPLOAD_PATH ? connection.ownerRequestRejection(request) : connection.requestRejection(request)
@@ -163,7 +165,7 @@ export function fileProxyBootstrap() {
   return `;(()=>{
     const original=globalThis.fetch.bind(globalThis);
     const sidebarMethods=new Set(['session.cwd','fs.tree','fs.search','fs.read','fs.write']);
-    const editMethods=${JSON.stringify(editTurnMethods)};
+    const editMethods=${JSON.stringify(pluginSessionMethods)};
     const accountPath=${JSON.stringify(sessionAccountPath)};
     const isRemoteId=value=>typeof value==='string'&&(value.startsWith('rh1.')||(/^[^@\0]+__[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)&&!value.endsWith('__local'))||(/^[^@\0]+@[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)&&!value.endsWith('@local')));
     const isSidebarApi=path=>path.startsWith('/sidebar/api/')&&sidebarMethods.has(path.slice('/sidebar/api/'.length));

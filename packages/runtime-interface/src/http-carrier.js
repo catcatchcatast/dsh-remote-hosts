@@ -12,6 +12,30 @@ export const editTurnMethods = Object.freeze({
   '/dsh-edit-turn/reply': 'GET',
   '/dsh-edit-turn/apply': 'POST',
 })
+export const sessionRewindMethods = Object.freeze({
+  '/api/session-rewind.plan': 'POST',
+  '/api/session-rewind.restore': 'POST',
+  '/api/session-rewind.candidates': 'POST',
+  '/api/session-rewind.inplace': 'POST',
+  '/api/session-rewind.cuts': 'POST',
+  '/api/session-rewind.diagnose': 'POST',
+  '/api/session-rewind.tail': 'POST',
+  '/api/session-rewind.surface': 'POST',
+  '/api/session-rewind.selfcheck': 'POST',
+})
+export const panoramaMethods = Object.freeze({
+  '/api-panorama/workspaces': 'GET',
+  '/api-panorama/overview': 'POST',
+  '/api-panorama/refresh': 'POST',
+  '/api-panorama/settings': 'POST',
+  '/api-panorama/accept': 'POST',
+  '/api-panorama/task/upsert': 'POST',
+  '/api-panorama/task/delete': 'POST',
+  '/api-panorama/diagnosis/findings': 'POST',
+  '/api-panorama/diagnosis/task-pack': 'POST',
+  '/api-panorama/memory/search': 'POST',
+  '/api-panorama/memory/raw': 'POST',
+})
 
 const MUX_MAX_PAYLOAD = 32 * 1024 * 1024
 
@@ -286,7 +310,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
 // Public change history: docs/PUBLIC-CHANGES.md
       const officialFileUpload = url.pathname === '/api/session/uploadFileBinary'
       const workspaceFileBytes = url.pathname === '/api/workspaceFiles/readBytes' || url.pathname === '/api/officeToPdf/render' || url.pathname === '/api/officeKit/render'
-      const editMethod = url.pathname === sessionAccountPath || url.pathname === '/remote-hosts/restart' || url.pathname === '/remote-hosts/createPairingQr' ? 'POST' : editTurnMethods[url.pathname]
+      const editMethod = url.pathname === sessionAccountPath || url.pathname === '/remote-hosts/restart' || url.pathname === '/remote-hosts/createPairingQr' ? 'POST' : (editTurnMethods[url.pathname] ?? sessionRewindMethods[url.pathname] ?? panoramaMethods[url.pathname])
       if (url.origin !== base.origin || (!sidebarJson && !sidebarUpload && !sidebarFile && !officialFileUpload && !workspaceFileBytes && !editMethod && url.pathname !== '/api/upload' && !['/api/upload/v2/', '/api/file-browser/v1/'].some(prefix => url.pathname.startsWith(prefix)))) throw new Error('CARRIER_ROUTE_INVALID')
       const method = init.method ?? 'GET'
       if (editMethod && method !== editMethod) throw new Error('CARRIER_METHOD_INVALID')

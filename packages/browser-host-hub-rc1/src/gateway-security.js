@@ -446,6 +446,11 @@ export function createGatewayAuthStore(options = {}) {
       audit({ event: 'device_revoked', deviceId })
       return true
     },
+    clearPairingCodes() {
+      const cleared = pairingCodes.size
+      pairingCodes.clear()
+      return cleared
+    },
   }
 }
 

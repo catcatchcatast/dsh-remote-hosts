@@ -274,3 +274,113 @@ test('createRemoteHostsClient forwards pairingUri, gatewayUrl, and connectIp for
   assert.equal(updated.hosts[1].id, 'home')
   assert.equal(calls.length, 2)
 })
+
+test('LOAD157p: sessionRewindMethods route through file-proxy and preserve panoramaMethods', async () => {
+  const { sessionRewindMethods, panoramaMethods } = await import('../packages/runtime-interface/src/http-carrier.js')
+  const { fileProxyRouteKind, fileProxyBootstrap, createFileProxyHandler } = await import('../packages/browser-host-hub-rc1/src/file-proxy.js')
+  const { decodeCompositeId } = await import('../packages/browser-host-hub-rc1/src/index.js')
+
+  for (const route of [
+    '/api/session-rewind.plan',
+    '/api/session-rewind.restore',
+    '/api/session-rewind.candidates',
+    '/api/session-rewind.inplace',
+    '/api/session-rewind.cuts',
+    '/api/session-rewind.diagnose',
+    '/api/session-rewind.tail',
+    '/api/session-rewind.surface',
+    '/api/session-rewind.selfcheck',
+  ]) {
+    assert.equal(sessionRewindMethods[route], 'POST')
+    assert.equal(fileProxyRouteKind(route), 'json')
+  }
+  assert.equal(panoramaMethods['/api-panorama/workspaces'], 'GET')
+  assert.equal(panoramaMethods['/api-panorama/overview'], 'POST')
+
+  const bootstrap = fileProxyBootstrap()
+  assert.ok(bootstrap.includes('/api/session-rewind.candidates'))
+  assert.ok(bootstrap.includes('/api/session-rewind.inplace'))
+
+  const forwarded = []
+  const handler = createFileProxyHandler(
+    { ownerRequestRejection: () => undefined, requestRejection: () => undefined },
+    new Map([['ubuntu-dell', {
+      async raw(path, init) {
+        forwarded.push({ path, method: init.method, body: JSON.parse(Buffer.from(init.body).toString('utf8')) })
+        return new Response(JSON.stringify({ ok: true, turns: [{ seq: 3 }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    }]]),
+    decodeCompositeId,
+  )
+
+  const body = Buffer.from(JSON.stringify({ sessionId: 'sess-99__ubuntu-dell', seq: 3, edit: true }))
+  const req = Object.assign(
+    (async function* () { yield body })(),
+    {
+      url: '/__dsh/remote-files/api/session-rewind.inplace',
+      method: 'POST',
+      headers: { host: '127.0.0.1:53579', 'content-type': 'application/json', 'content-length': String(body.byteLength) },
+      socket: { remoteAddress: '127.0.0.1' },
+      once() {},
+      removeListener() {},
+      resume() {},
+    },
+  )
+  let status = 0
+  let respHeaders = {}
+  const chunks = []
+  const res = {
+    headersSent: false,
+    once() {},
+    removeListener() {},
+    writeHead(s, h) { status = s; respHeaders = h; this.headersSent = true },
+    write(c) { chunks.push(Buffer.from(c)); return true },
+    end(c) { if (c) chunks.push(Buffer.from(c)); this.writableEnded = true },
+    on() { return this },
+    emit() { return false },
+  }
+  // Use Node PassThrough so stream pipeline completes cleanly
+  const { PassThrough } = await import('node:stream')
+  const out = new PassThrough()
+  out.writeHead = (s, h) => { status = s; respHeaders = h; out.headersSent = true }
+  const collected = []
+  out.on('data', chunk => collected.push(chunk))
+  await handler(req, out)
+  assert.equal(status, 200)
+  assert.equal(respHeaders['content-type'], 'application/json')
+  assert.equal(forwarded.length, 1)
+  assert.equal(forwarded[0].path, '/api/session-rewind.inplace')
+  assert.deepEqual(forwarded[0].body, { sessionId: 'sess-99', seq: 3, edit: true })
+  assert.deepEqual(JSON.parse(Buffer.concat(collected).toString('utf8')), { ok: true, turns: [{ seq: 3 }] })
+})
+
+test('LOAD157p: BrowserHostHub routes sidechat.<raw>.<gen>__<hostId> session/create natively to remote host', async () => {
+  const { BrowserHostHub, decodeCompositeId } = await import('../packages/browser-host-hub-rc1/src/index.js')
+  assert.deepEqual(decodeCompositeId('sidechat.abc-123.0__ubuntu-dell'), {
+    hostId: 'ubuntu-dell',
+    rawId: 'sidechat.abc-123.0',
+  })
+  const calls = []
+  const hub = new BrowserHostHub({
+    perHost: new Map([
+      ['local', { async call(ep, payload) { calls.push({ host: 'local', ep, payload }); return { ok: true, value: { sessionId: payload.args.request.sessionId } } }, async *open() {} }],
+      ['ubuntu-dell', { async call(ep, payload) { calls.push({ host: 'ubuntu-dell', ep, payload }); return { ok: true, value: { sessionId: payload.args.request.sessionId } } }, async *open() {} }],
+    ]),
+    selectedHost: 'local',
+  })
+  try {
+    const res = await hub.call('session/create', {
+      args: { request: { sessionId: 'sidechat.abc-123.0__ubuntu-dell', agentPreset: 'side-chat', cwd: '/home/user/proj' } },
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.value.sessionId, 'sidechat.abc-123.0__ubuntu-dell')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].host, 'ubuntu-dell')
+    assert.equal(calls[0].ep, 'session/create')
+    assert.equal(calls[0].payload.args.request.sessionId, 'sidechat.abc-123.0')
+    assert.equal(calls[0].payload.args.request.agentPreset, 'side-chat')
+    assert.equal(calls[0].payload.args.request.cwd, '/home/user/proj')
+  } finally {
+    await hub.close?.()
+  }
+})

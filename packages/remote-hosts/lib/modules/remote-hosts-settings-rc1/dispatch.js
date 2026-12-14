@@ -9,6 +9,16 @@ import { basename, join } from 'node:path'
 import { validateTarget } from '../rc1-host-carriers/index.js'
 import { publicErrorCode, publicHost } from './public.js'
 import { DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, loadUiState, mergeTargets, normalizeStandardGatewayState, saveUiState } from './store.js'
+import {
+  defaultGatewayTlsDir,
+  detectTailscaleStatus,
+  ensureTailscaleTlsCert,
+  isLoopbackHost,
+  localInterfaceAddresses,
+  reconcileGatewayFirewall,
+  resolveSmartBindHost,
+  selfTestGatewayHttps,
+} from './gateway-provision.js'
 
 export const CHANNEL = '/remote-hosts'
 
@@ -203,10 +213,33 @@ export function createDispatcher(deps) {
     diagnostics,
     localLabel = 'Local',
     peerKeysDir = join(homedir(), '.dsh-mobile', 'peer-keys'),
+    tlsDir = defaultGatewayTlsDir(),
+    authFileDefault = join(homedir(), '.dsh-mobile', 'gateway-auth.json'),
+    detectTailscale = detectTailscaleStatus,
+    ensureTlsCert = ensureTailscaleTlsCert,
+    reconcileFirewall = reconcileGatewayFirewall,
+    selfTestGateway = selfTestGatewayHttps,
+    getLocalAddresses = localInterfaceAddresses,
     redeemPairing = defaultRedeemPairing,
     loadState = loadUiState,
     saveState = saveUiState,
   } = deps
+
+  let cachedTailscale = null
+  let cachedTailscaleAt = 0
+  let lastProvision = null
+
+  async function readTailscale(force = false) {
+    const now = Date.now()
+    if (!force && cachedTailscale && now - cachedTailscaleAt < 30_000) return cachedTailscale
+    try {
+      cachedTailscale = await detectTailscale()
+    } catch {
+      cachedTailscale = { running: false, tailscaleIp: '', dnsName: '', certDomains: [], hostName: '' }
+    }
+    cachedTailscaleAt = Date.now()
+    return cachedTailscale
+  }
 
   async function readState() {
     return loadState(storeFile)
@@ -225,26 +258,38 @@ export function createDispatcher(deps) {
     return list
   }
 
-  function gatewaySnapshot(persistedGateway) {
+  function gatewaySnapshot(persistedGateway, ts = cachedTailscale) {
     const ctrl = typeof standardGatewayControl === 'function' ? standardGatewayControl() : standardGatewayControl
-    if (ctrl && typeof ctrl.snapshot === 'function') {
-      return { ...ctrl.snapshot(), available: true }
-    }
-    const cfg = persistedGateway ?? {
-      enabled: false,
-      host: DEFAULT_STANDARD_GATEWAY_HOST,
-      port: DEFAULT_STANDARD_GATEWAY_PORT,
-      tagRemoteWorkspaces: true,
-    }
+    const base = (ctrl && typeof ctrl.snapshot === 'function')
+      ? { ...ctrl.snapshot(), available: true }
+      : {
+          ...(persistedGateway ?? {
+            enabled: false,
+            host: DEFAULT_STANDARD_GATEWAY_HOST,
+            port: DEFAULT_STANDARD_GATEWAY_PORT,
+            tagRemoteWorkspaces: true,
+          }),
+          defaultPort: DEFAULT_STANDARD_GATEWAY_PORT,
+          state: 'stopped',
+          boundHost: null,
+          boundPort: null,
+          lastError: null,
+          envManaged: false,
+          available: false,
+        }
+    const tlsReady = base.protocol === 'https' && base.state === 'listening'
+    const defaultHost = (!persistedGateway && base.enabled !== true && (!base.host || base.host === DEFAULT_STANDARD_GATEWAY_HOST) && ts?.tailscaleIp)
+      ? ts.tailscaleIp
+      : base.host
     return {
-      ...cfg,
-      defaultPort: DEFAULT_STANDARD_GATEWAY_PORT,
-      state: 'stopped',
-      boundHost: null,
-      boundPort: null,
-      lastError: null,
-      envManaged: false,
-      available: false,
+      ...base,
+      host: defaultHost,
+      ...(ts?.tailscaleIp ? { tailscaleIp: ts.tailscaleIp } : {}),
+      ...(ts?.dnsName ? { tailscaleDns: ts.dnsName } : {}),
+      tlsReady,
+      ...(lastProvision?.firewallStatus ? { firewallStatus: lastProvision.firewallStatus } : {}),
+      ...(typeof lastProvision?.selfTestOk === 'boolean' ? { selfTestOk: lastProvision.selfTestOk } : {}),
+      ...(Number.isInteger(lastProvision?.cleanedCount) ? { cleanedCount: lastProvision.cleanedCount } : {}),
     }
   }
 
@@ -255,7 +300,7 @@ export function createDispatcher(deps) {
   }
 
   async function status() {
-    const uiState = await readState()
+    const [uiState, ts] = await Promise.all([readState(), readTailscale(false)])
     const list = mergeTargets(seedTargets, uiState.targets, uiState.removed)
     const live = control.snapshot()
     const local = live.local ?? {}
@@ -286,7 +331,7 @@ export function createDispatcher(deps) {
     return {
       hosts,
       suggestedLocalPort: 0,
-      standardGateway: gatewaySnapshot(uiState.standardGateway),
+      standardGateway: gatewaySnapshot(uiState.standardGateway, ts),
     }
   }
 
@@ -434,22 +479,136 @@ export function createDispatcher(deps) {
     if (!ctrl || typeof ctrl.applyConfig !== 'function') throw new Error('GATEWAY_UNAVAILABLE')
     const state = await readState()
     const current = ctrl.snapshot?.() ?? state.standardGateway ?? {}
-    const next = normalizeStandardGatewayState({
-      enabled: payload?.enabled === undefined ? current.enabled === true : payload.enabled === true,
-      host: payload?.host === undefined ? (current.host ?? DEFAULT_STANDARD_GATEWAY_HOST) : payload.host,
-      port: payload?.port === undefined ? (current.port ?? DEFAULT_STANDARD_GATEWAY_PORT) : payload.port,
-      tagRemoteWorkspaces: payload?.tagRemoteWorkspaces === undefined ? current.tagRemoteWorkspaces !== false : payload.tagRemoteWorkspaces !== false,
-      tlsCertFile: payload?.tlsCertFile === undefined ? current.tlsCertFile : payload.tlsCertFile,
-      tlsKeyFile: payload?.tlsKeyFile === undefined ? current.tlsKeyFile : payload.tlsKeyFile,
-      requireTailscale: payload?.requireTailscale === undefined ? current.requireTailscale === true : payload.requireTailscale === true,
-      allowedNodes: payload?.allowedNodes === undefined ? current.allowedNodes : payload.allowedNodes,
-      authFile: payload?.authFile === undefined ? current.authFile : payload.authFile,
-    })
-    if (next.enabled && next.port === webPort) {
+    const enabled = payload?.enabled === undefined ? current.enabled === true : payload.enabled === true
+    const rawHostInput = payload?.host === undefined ? (current.host ?? DEFAULT_STANDARD_GATEWAY_HOST) : String(payload.host ?? '').trim()
+    const tagRemoteWorkspaces = payload?.tagRemoteWorkspaces === undefined ? current.tagRemoteWorkspaces !== false : payload.tagRemoteWorkspaces !== false
+    const requestedPort = payload?.port === undefined ? (current.port ?? DEFAULT_STANDARD_GATEWAY_PORT) : payload.port
+
+    // Validate explicit host & port early before touching certs/firewall
+    if (rawHostInput && rawHostInput.toLowerCase() !== 'auto') {
+      normalizeStandardGatewayState({ enabled, host: rawHostInput, port: requestedPort, tagRemoteWorkspaces })
+    } else {
+      normalizeStandardGatewayState({ enabled, host: DEFAULT_STANDARD_GATEWAY_HOST, port: requestedPort, tagRemoteWorkspaces })
+    }
+    const normalizedPort = Number(requestedPort === '' || requestedPort === undefined || requestedPort === null ? DEFAULT_STANDARD_GATEWAY_PORT : requestedPort)
+    if (enabled && normalizedPort === webPort) {
       throw new Error('DUPLICATE_HOST_TARGET')
     }
-    await ctrl.applyConfig(next)
+
+    const previousWasNetwork = current.enabled === true && !isLoopbackHost(current.boundHost || current.host)
+    const hadStaleAllowedNodes = Array.isArray(current.allowedNodes) && current.allowedNodes.length > 0 && !Array.isArray(payload?.allowedNodes)
+    let cleanedCount = hadStaleAllowedNodes ? 1 : 0
+
+    // Case 1: Disabling gateway — stop listener, clear pending pairing codes, clean managed firewall rules
+    if (!enabled) {
+      const next = normalizeStandardGatewayState({
+        enabled: false,
+        host: rawHostInput && rawHostInput.toLowerCase() !== 'auto' ? rawHostInput : (current.host ?? DEFAULT_STANDARD_GATEWAY_HOST),
+        port: normalizedPort,
+        tagRemoteWorkspaces,
+        requireTailscale: false,
+        allowedNodes: [],
+        authFile: payload?.authFile === undefined ? current.authFile : payload.authFile,
+      })
+      await ctrl.applyConfig({ ...next, tlsCertFile: '', tlsKeyFile: '', allowedNodes: [] })
+      let fwStatus = 'ok'
+      if (previousWasNetwork) {
+        const fwRes = await reconcileFirewall({ enabled: false, host: next.host, port: next.port })
+        fwStatus = fwRes.status
+        cleanedCount += fwRes.cleanedRules?.length ?? 0
+      }
+      await saveState(storeFile, state.targets, state.removed, next)
+      lastProvision = { tlsReady: false, firewallStatus: fwStatus, selfTestOk: false, cleanedCount }
+      return status()
+    }
+
+    // Case 2: Enabling on explicit loopback (127.0.0.1 / ::1) — local testing mode, strip stale TLS/Tailscale/firewall residue
+    if (rawHostInput && rawHostInput.toLowerCase() !== 'auto' && isLoopbackHost(rawHostInput)) {
+      const next = normalizeStandardGatewayState({
+        enabled: true,
+        host: rawHostInput,
+        port: normalizedPort,
+        tagRemoteWorkspaces,
+        requireTailscale: false,
+        allowedNodes: [],
+        authFile: payload?.authFile === undefined ? current.authFile : payload.authFile,
+      })
+      const applied = await ctrl.applyConfig({ ...next, tlsCertFile: '', tlsKeyFile: '', allowedNodes: [] })
+      let fwStatus = 'ok'
+      if (previousWasNetwork) {
+        const fwRes = await reconcileFirewall({ enabled: false, host: next.host, port: next.port })
+        fwStatus = fwRes.status
+        cleanedCount += fwRes.cleanedRules?.length ?? 0
+      }
+      const probe = await selfTestGateway({ protocol: 'http', connectIp: '127.0.0.1', dnsName: '127.0.0.1', port: applied.boundPort })
+      if (!probe.ok) throw new Error('GATEWAY_SELF_TEST_FAILED')
+      await saveState(storeFile, state.targets, state.removed, next)
+      lastProvision = { tlsReady: false, firewallStatus: fwStatus, selfTestOk: true, cleanedCount }
+      return status()
+    }
+
+    // Case 3: Enabling network-facing multi-host gateway — full auto-provision:
+    // detect Tailscale -> auto-heal host -> auto-issue/validate TLS & clean stale certs
+    // -> reconcile OS firewall -> live rebind -> real HTTPS+SNI self-test -> persist clean state
+    const ts = await readTailscale(true)
+    signal?.throwIfAborted()
+    if (!ts.running || !ts.tailscaleIp) {
+      throw new Error('GATEWAY_TAILSCALE_UNAVAILABLE')
+    }
+    const resolvedHost = resolveSmartBindHost(rawHostInput, ts.tailscaleIp, getLocalAddresses())
+    if (!ts.dnsName || (Array.isArray(ts.certDomains) && ts.certDomains.length === 0)) {
+      throw new Error('GATEWAY_TAILSCALE_HTTPS_DISABLED')
+    }
+
+    let certFile = payload?.tlsCertFile
+    let keyFile = payload?.tlsKeyFile
+    let certRenewed = false
+    let certDns = ts.dnsName
+    if (!certFile || !keyFile) {
+      const certRes = await ensureTlsCert({ dnsName: ts.dnsName, tlsDir })
+      signal?.throwIfAborted()
+      certFile = certRes.certFile
+      keyFile = certRes.keyFile
+      certRenewed = certRes.renewed === true
+      certDns = certRes.dnsName || ts.dnsName
+      cleanedCount += certRes.cleanedFiles?.length ?? 0
+    }
+
+    const fwRes = await reconcileFirewall({ enabled: true, host: resolvedHost, port: normalizedPort })
+    signal?.throwIfAborted()
+    cleanedCount += fwRes.cleanedRules?.length ?? 0
+
+    const next = normalizeStandardGatewayState({
+      enabled: true,
+      host: resolvedHost,
+      port: normalizedPort,
+      tagRemoteWorkspaces,
+      tlsCertFile: certFile,
+      tlsKeyFile: keyFile,
+      requireTailscale: payload?.requireTailscale === undefined ? true : payload.requireTailscale === true,
+      allowedNodes: Array.isArray(payload?.allowedNodes) ? payload.allowedNodes : [],
+      authFile: payload?.authFile === undefined ? (current.authFile || authFileDefault) : payload.authFile,
+    })
+
+    const applied = await ctrl.applyConfig({ ...next, allowedNodes: next.allowedNodes ?? [] }, { forceRebind: certRenewed })
+    const probeIp = isConcretePeerIp(applied.boundHost) ? applied.boundHost : ts.tailscaleIp
+    const probe = await selfTestGateway({
+      protocol: 'https',
+      connectIp: probeIp,
+      dnsName: certDns,
+      port: applied.boundPort,
+    })
+    if (!probe.ok) {
+      throw new Error('GATEWAY_SELF_TEST_FAILED')
+    }
+
     await saveState(storeFile, state.targets, state.removed, next)
+    lastProvision = {
+      tlsReady: true,
+      firewallStatus: fwRes.status,
+      selfTestOk: true,
+      cleanedCount,
+    }
     return status()
   }
 
@@ -475,8 +634,15 @@ export function createDispatcher(deps) {
     const publicHost = (typeof payload?.publicHost === 'string' && payload.publicHost.trim())
       ? payload.publicHost.trim()
       : (hasDnsCert ? certBase : (snap.boundHost && snap.boundHost !== '0.0.0.0' ? snap.boundHost : hostname()))
+    if (proto !== 'https' && !isLoopbackHost(publicHost) && !isLoopbackHost(snap.boundHost)) {
+      throw new Error('GATEWAY_TLS_FILES_REQUIRED')
+    }
     const baseUrl = `${proto}://${publicHost}:${snap.boundPort}`
-    const connectIp = isConcretePeerIp(snap.boundHost) ? snap.boundHost : ''
+    let connectIp = isConcretePeerIp(snap.boundHost) ? snap.boundHost : ''
+    if (!connectIp && !isLoopbackHost(publicHost)) {
+      const ts = await readTailscale(false)
+      if (isConcretePeerIp(ts?.tailscaleIp)) connectIp = ts.tailscaleIp
+    }
 
     const rawSlug = (hasDnsCert ? certBase.split('.')[0] : hostname())
       .toLowerCase()

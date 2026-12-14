@@ -1277,3 +1277,248 @@ test('LOAD157o: SSH targets are retired while PC-to-PC pairing via QR URI and .d
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('LOAD157q: computeWindowsFirewallPlan & resolveSmartBindHost detect stale residue and skip UAC when clean', async () => {
+  const { computeWindowsFirewallPlan, resolveSmartBindHost } = await import('../packages/remote-hosts-settings-rc1/src/gateway-provision.js')
+
+  // 1. Clean matching rule -> zero UAC needed
+  const cleanPlan = computeWindowsFirewallPlan({
+    profiles: [{ Name: 'Private', Enabled: true, DefaultInboundAction: 'Block' }],
+    managed: [{ Name: 'DSH-Standard-Gateway-58942-Tailscale', Enabled: true, Action: 'Allow', LocalPort: '58942' }],
+    blockers: [],
+  }, { enabled: true, host: '100.64.0.10', port: 58942, execPath: 'D:\\dsh\\dsh.exe' })
+  assert.equal(cleanPlan.needsElevation, false)
+  assert.deepEqual(cleanPlan.staleManagedNames, [])
+
+  // 2. Port changed 58942 -> 59000 + active DeepSeek Harness Block rule -> cleans old rule, disables blocker, opens 59000
+  const switchPlan = computeWindowsFirewallPlan({
+    profiles: [{ Name: 'Public', Enabled: true, DefaultInboundAction: 'Block' }],
+    managed: [{ Name: 'DSH-Standard-Gateway-58942-Tailscale', Enabled: true, Action: 'Allow', LocalPort: '58942' }],
+    blockers: [{ Name: 'BlockDshInbound', DisplayName: 'DeepSeek Harness' }],
+  }, { enabled: true, host: '100.64.0.10', port: 59000, execPath: 'D:\\dsh\\dsh.exe' })
+  assert.equal(switchPlan.needsElevation, true)
+  assert.deepEqual(switchPlan.staleManagedNames, ['DSH-Standard-Gateway-58942-Tailscale'])
+  assert.deepEqual(switchPlan.blockerNames, ['BlockDshInbound'])
+  assert.equal(switchPlan.needCreateRule, true)
+  assert.equal(switchPlan.targetRuleName, 'DSH-Standard-Gateway-59000-Tailscale')
+
+  // 3. Disabling gateway cleans up stale managed rule
+  const disablePlan = computeWindowsFirewallPlan({
+    profiles: [{ Name: 'Public', Enabled: true, DefaultInboundAction: 'Block' }],
+    managed: [{ Name: 'DSH-Standard-Gateway-58942-Tailscale', Enabled: true, Action: 'Allow', LocalPort: '58942' }],
+    blockers: [],
+  }, { enabled: false, host: '100.64.0.10', port: 58942, execPath: 'D:\\dsh\\dsh.exe' })
+  assert.equal(disablePlan.needsElevation, true)
+  assert.deepEqual(disablePlan.staleManagedNames, ['DSH-Standard-Gateway-58942-Tailscale'])
+  assert.equal(disablePlan.needCreateRule, false)
+
+  // 4. All firewall profiles disabled (like Home) and no stale rules -> zero UAC needed
+  const homePlan = computeWindowsFirewallPlan({
+    profiles: [{ Name: 'Private', Enabled: false, DefaultInboundAction: 'Block' }],
+    managed: [],
+    blockers: [],
+  }, { enabled: true, host: '100.64.0.20', port: 58942, execPath: 'D:\\dsh\\dsh.exe' })
+  assert.equal(homePlan.needsElevation, false)
+
+  // 5. Smart bind host healing
+  const localIps = new Set(['127.0.0.1', '100.64.0.10'])
+  assert.equal(resolveSmartBindHost('', '100.64.0.10', localIps), '100.64.0.10')
+  assert.equal(resolveSmartBindHost('auto', '100.64.0.10', localIps), '100.64.0.10')
+  assert.equal(resolveSmartBindHost('100.64.99.99', '100.64.0.10', localIps), '100.64.0.10')
+  assert.equal(resolveSmartBindHost('127.0.0.1', '100.64.0.10', localIps), '127.0.0.1')
+  assert.equal(resolveSmartBindHost('0.0.0.0', '100.64.0.10', localIps), '0.0.0.0')
+})
+
+test('LOAD157q: updateStandardGateway auto-provisions cert/firewall, cleans residue, self-tests, and emits ready QR', async () => {
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-gw-load157q-'))
+  const storeFile = join(dir, 'targets.json')
+  const tlsDir = join(dir, 'gateway-tls')
+  mkdirSync(tlsDir, { recursive: true })
+  // Seed targets.json with stale SSH fields and stale allowedNodes
+  writeFileSync(storeFile, JSON.stringify({
+    version: 1,
+    targets: [{
+      id: 'home',
+      label: 'Home',
+      alias: 'OLD-SSH-ALIAS',
+      configFile: '/old/.ssh/config',
+      localPort: 34080,
+      launch: 'none',
+      transport: 'gateway',
+      gatewayUrl: 'https://home.example.ts.net:58942',
+      connectIp: '100.64.0.20',
+      tokenFile: '/tmp/home.token',
+      enabled: true,
+    }],
+    removed: [],
+    standardGateway: {
+      enabled: true,
+      host: '100.64.99.99',
+      port: 58942,
+      allowedNodes: ['old-device-only'],
+      requireTailscale: true,
+    },
+  }, null, 2))
+
+  let currentSnap = {
+    enabled: true,
+    host: '100.64.99.99',
+    port: 58942,
+    protocol: 'https',
+    tagRemoteWorkspaces: true,
+    requireTailscale: true,
+    allowedNodes: ['old-device-only'],
+    state: 'listening',
+    boundHost: '100.64.99.99',
+    boundPort: 58942,
+    tlsCertFile: join(tlsDir, 'old-host.example.ts.net.crt'),
+    tlsKeyFile: join(tlsDir, 'old-host.example.ts.net.key'),
+    defaultPort: 58942,
+    lastError: null,
+    envManaged: false,
+  }
+  const appliedCalls = []
+  const fwCalls = []
+  const selfTestCalls = []
+  let issuedCodes = []
+  const mockCtrl = {
+    snapshot: () => ({ ...currentSnap }),
+    async applyConfig(next, opts) {
+      appliedCalls.push({ next, opts })
+      issuedCodes = []
+      currentSnap = {
+        ...currentSnap,
+        ...next,
+        protocol: (next.tlsCertFile && next.tlsKeyFile) ? 'https' : 'http',
+        state: next.enabled ? 'listening' : 'stopped',
+        boundHost: next.enabled ? next.host : null,
+        boundPort: next.enabled ? next.port : null,
+      }
+      return { ...currentSnap }
+    },
+    createPairingCode(opts) {
+      const code = `fresh-code-${issuedCodes.length + 1}`
+      issuedCodes.push(code)
+      return { code, expiresAt: Date.now() + (opts?.ttlMs ?? 120_000) }
+    },
+  }
+
+  let tsState = {
+    running: true,
+    tailscaleIp: '100.64.0.10',
+    dnsName: 'laptop-new.example.ts.net',
+    certDomains: ['laptop-new.example.ts.net'],
+    hostName: 'LAPTOP-NEW',
+  }
+  let selfTestOk = true
+
+  const dispatcher = createDispatcher({
+    seedTargets: [],
+    webPort: 53579,
+    storeFile,
+    tlsDir,
+    control: { snapshot: () => ({ local: { state: 'connected' }, remotes: {} }), async hydrate() {} },
+    standardGatewayControl: mockCtrl,
+    detectTailscale: async () => ({ ...tsState }),
+    getLocalAddresses: () => new Set(['127.0.0.1', '100.64.0.10']),
+    ensureTlsCert: async ({ dnsName }) => ({
+      certFile: join(tlsDir, `${dnsName}.crt`),
+      keyFile: join(tlsDir, `${dnsName}.key`),
+      dnsName,
+      renewed: true,
+      cleanedFiles: ['old-host.example.ts.net.crt', 'old-host.example.ts.net.key'],
+      validTo: '2027-01-01T00:00:00Z',
+    }),
+    reconcileFirewall: async opts => {
+      fwCalls.push(opts)
+      return { status: 'ok', changed: true, cleanedRules: ['DSH-Standard-Gateway-58942-Tailscale'] }
+    },
+    selfTestGateway: async opts => {
+      selfTestCalls.push(opts)
+      return { ok: selfTestOk, status: selfTestOk ? 401 : 0, errorCode: selfTestOk ? '' : 'ECONNREFUSED' }
+    },
+  })
+
+  try {
+    // 1. Save with stale IP + new port 59000 -> auto-heals IP, issues cert, cleans 2 old cert files + 1 old fw rule + stale allowedNodes
+    const res = await dispatcher('updateStandardGateway', { enabled: true, host: '100.64.99.99', port: 59000, tagRemoteWorkspaces: true })
+    assert.equal(res.ok, true)
+    assert.equal(res.value.standardGateway.boundHost, '100.64.0.10')
+    assert.equal(res.value.standardGateway.boundPort, 59000)
+    assert.equal(res.value.standardGateway.protocol, 'https')
+    assert.equal(res.value.standardGateway.tlsReady, true)
+    assert.equal(res.value.standardGateway.firewallStatus, 'ok')
+    assert.equal(res.value.standardGateway.selfTestOk, true)
+    assert.equal(res.value.standardGateway.cleanedCount, 4) // 1 stale allowedNodes + 2 stale certs + 1 stale fw rule
+    assert.equal(appliedCalls[0].opts.forceRebind, true)
+    assert.deepEqual(appliedCalls[0].next.allowedNodes, [])
+    assert.equal(appliedCalls[0].next.requireTailscale, true)
+    assert.equal(selfTestCalls[0].dnsName, 'laptop-new.example.ts.net')
+    assert.equal(selfTestCalls[0].connectIp, '100.64.0.10')
+    assert.equal(selfTestCalls[0].port, 59000)
+
+    // Verify targets.json had legacy SSH residue stripped cleanly
+    const saved = JSON.parse(readFileSync(storeFile, 'utf8'))
+    assert.equal(saved.targets[0].alias, undefined)
+    assert.equal(saved.targets[0].configFile, undefined)
+    assert.equal(saved.targets[0].localPort, undefined)
+    assert.equal(saved.standardGateway.host, '100.64.0.10')
+    assert.equal(saved.standardGateway.allowedNodes, undefined)
+
+    // 2. Immediate QR generation produces ready-to-use https://<dns>:59000 with &ip=100.64.0.10
+    const qr = await dispatcher('createPairingQr', {})
+    assert.equal(qr.ok, true)
+    assert.equal(qr.value.baseUrl, 'https://laptop-new.example.ts.net:59000')
+    assert.equal(qr.value.connectIp, '100.64.0.10')
+    assert.ok(qr.value.uri.includes('ip=100.64.0.10'))
+
+    // 3. Binding 0.0.0.0 still attaches Tailscale connectIp to QR
+    const resZero = await dispatcher('updateStandardGateway', { enabled: true, host: '0.0.0.0', port: 59000 })
+    assert.equal(resZero.ok, true)
+    const qrZero = await dispatcher('createPairingQr', {})
+    assert.equal(qrZero.ok, true)
+    assert.equal(qrZero.value.connectIp, '100.64.0.10')
+
+    // 4. Error gating when Tailscale HTTPS disabled or self-test fails
+    selfTestOk = false
+    const badProbe = await dispatcher('updateStandardGateway', { enabled: true, host: '100.64.0.10', port: 59001 })
+    assert.equal(badProbe.ok, false)
+    assert.equal(badProbe.error.code, 'GATEWAY_SELF_TEST_FAILED')
+    selfTestOk = true
+
+    tsState = { ...tsState, certDomains: [] }
+    const noHttps = await dispatcher('updateStandardGateway', { enabled: true, host: '100.64.0.10', port: 59001 })
+    assert.equal(noHttps.ok, false)
+    assert.equal(noHttps.error.code, 'GATEWAY_TAILSCALE_HTTPS_DISABLED')
+
+    tsState = { ...tsState, running: false, tailscaleIp: '' }
+    const noTs = await dispatcher('updateStandardGateway', { enabled: true, host: '100.64.0.10', port: 59001 })
+    assert.equal(noTs.ok, false)
+    assert.equal(noTs.error.code, 'GATEWAY_TAILSCALE_UNAVAILABLE')
+
+    // 5. Disabling cleans managed firewall rule
+    const off = await dispatcher('updateStandardGateway', { enabled: false })
+    assert.equal(off.ok, true)
+    assert.equal(fwCalls.at(-1).enabled, false)
+
+    // 6. Fresh machine default host prefers detected Tailscale IP and falls back to 127.0.0.1 when Tailscale unavailable
+    const freshStore = join(dir, 'fresh-targets.json')
+    const makeFresh = detectTailscale => createDispatcher({
+      seedTargets: [],
+      webPort: 53579,
+      storeFile: freshStore,
+      control: { snapshot: () => ({ local: { state: 'connected' }, remotes: {} }), async hydrate() {} },
+      standardGatewayControl: { snapshot: () => ({ enabled: false, host: '127.0.0.1', port: 58942, protocol: 'http', tagRemoteWorkspaces: true, state: 'stopped', boundHost: null, boundPort: null, lastError: null, envManaged: false, defaultPort: 58942 }) },
+      detectTailscale,
+    })
+    const withTs = await makeFresh(async () => ({ running: true, tailscaleIp: '100.64.0.10', dnsName: 'box.tail.ts.net', certDomains: ['box.tail.ts.net'], hostName: 'box' }))('status')
+    assert.equal(withTs.ok, true)
+    assert.equal(withTs.value.standardGateway.host, '100.64.0.10')
+    const withoutTs = await makeFresh(async () => ({ running: false, tailscaleIp: '', dnsName: '', certDomains: [], hostName: '' }))('status')
+    assert.equal(withoutTs.ok, true)
+    assert.equal(withoutTs.value.standardGateway.host, '127.0.0.1')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

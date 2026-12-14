@@ -9,7 +9,7 @@ const CHANNEL = '/remote-hosts'
 const METHODS = new Set(['status', 'discoverAliases', 'add', 'update', 'remove', 'retry', 'disconnect', 'restart', 'exportDiagnostics', 'updateStandardGateway', 'createPairingQr'])
 const REQUEST_KEYS = new Set(['id', 'hostId', 'label', 'alias', 'localPort', 'remotePort', 'launch', 'enabled', 'host', 'port', 'tagRemoteWorkspaces', 'publicHost', 'deviceId', 'pairingUri', 'gatewayUrl', 'connectIp'])
 const HOST_KEYS = ['id', 'kind', 'label', 'alias', 'transport', 'gatewayUrl', 'connectIp', 'state', 'lastError', 'localPort', 'remotePort', 'launch', 'enabled', 'restartAvailable', 'restartState', 'helperReadable']
-const STANDARD_GATEWAY_KEYS = ['enabled', 'host', 'port', 'protocol', 'tagRemoteWorkspaces', 'defaultPort', 'state', 'boundHost', 'boundPort', 'lastError', 'envManaged', 'available']
+const STANDARD_GATEWAY_KEYS = ['enabled', 'host', 'port', 'protocol', 'tagRemoteWorkspaces', 'defaultPort', 'state', 'boundHost', 'boundPort', 'lastError', 'envManaged', 'available', 'tailscaleIp', 'tailscaleDns', 'tlsReady', 'firewallStatus', 'selfTestOk', 'cleanedCount']
 const PAIRING_QR_KEYS = ['uri', 'hostId', 'label', 'baseUrl', 'connectIp', 'deviceId', 'expiresAt', 'ttlSec']
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const failure = code => Object.assign(new Error(code), { code })
