@@ -1366,6 +1366,24 @@ export function createBrowserBootstrapScript(options = {}) {
     {prefix:'/api/account/',kind:'account',methodPrefix:'account/'},
     {prefix:'/remote-hosts/',kind:'management'}
   ]);
+  const DIRECT_LOCAL_API_PREFIXES=Object.freeze([
+    'account/',
+    'schedule/',
+    'mcpManager/',
+    'pluginManager/',
+    'pluginMarket/',
+    'pluginRegistryProbe/',
+    'credentials/',
+    'terminal/',
+    'web/',
+    'productAnalytics/',
+    'remoteAccess/',
+    'toolResults/',
+    'sessionFeedback/',
+    'sessionReferenceResolver/',
+    'fileUploads/'
+  ]);
+  const isDirectLocalApi=endpoint=>typeof endpoint==='string' && DIRECT_LOCAL_API_PREFIXES.some(prefix=>endpoint.startsWith(prefix) && endpoint.length>prefix.length);
   const SELECTOR=${scriptLiteral(HOST_SELECTOR)};
   const ALLOWLIST=new Set(${scriptLiteral(HOST_RPC_ALLOWLIST)});
   const STREAM_ENDPOINTS=new Set(${scriptLiteral([...STREAM_ENDPOINTS])});
@@ -1453,8 +1471,10 @@ export function createBrowserBootstrapScript(options = {}) {
     }
     if(!url.pathname.startsWith(API_PREFIX+'/')) throw new TypeError('transport path is not allowed');
     const endpoint=decodeURIComponent(url.pathname.slice(API_PREFIX.length+1));
-    if(!ALLOWLIST.has(endpoint) || url.pathname!==API_PREFIX+'/'+endpoint) throw new TypeError('RPC endpoint is not allowlisted: '+endpoint);
-    return {url,endpoint};
+    if(url.pathname!==API_PREFIX+'/'+endpoint) throw new TypeError('RPC endpoint is not allowlisted: '+endpoint);
+    if(ALLOWLIST.has(endpoint)) return {url,endpoint};
+    if(isDirectLocalApi(endpoint)) return {url,endpoint,direct:true,kind:'local-api',envelopeMethod:endpoint};
+    throw new TypeError('RPC endpoint is not allowlisted: '+endpoint);
   };
   const validateDirectRequest=(target,init)=>{
     const label=target.kind;
@@ -1774,8 +1794,8 @@ export function createBrowserBootstrapScript(options = {}) {
     },error=>{if(read && coldRestoreConsumed===read.consume) read.consume(undefined,'failed');throw error;});
   };
   async function* openStream(endpoint,payload,signal){
-    if(endpoint.startsWith('account/')){
-      if(typeof state.openLocalAccountStream!=='function') throw new Error('local account stream is not initialized');
+    if(isDirectLocalApi(endpoint) && !STREAM_ENDPOINTS.has(endpoint)){
+      if(typeof state.openLocalAccountStream!=='function') throw new Error('local official stream is not initialized');
       yield* state.openLocalAccountStream(endpoint,payload,signal);
       return;
     }

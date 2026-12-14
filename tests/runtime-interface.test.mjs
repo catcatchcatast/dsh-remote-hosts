@@ -384,3 +384,68 @@ test('LOAD157p: BrowserHostHub routes sidechat.<raw>.<gen>__<hostId> session/cre
     await hub.close?.()
   }
 })
+
+test('LOAD157s: browser bootstrap passes schedule/* and other official local APIs directly while preserving BFF allowlist & rejecting unknown endpoints', async () => {
+  const vm = await import('node:vm')
+  const { createBrowserBootstrapScript } = await import('../packages/browser-host-hub-rc1/src/index.js')
+  const script = createBrowserBootstrapScript({ hosts: [{ hostId: 'local', label: 'Local' }] })
+  const fetchCalls = []
+  const localStreamCalls = []
+  const sandbox = {
+    location: { href: 'http://127.0.0.1:53579/', origin: 'http://127.0.0.1:53579' },
+    URL,
+    Headers,
+    Response,
+    ReadableStream,
+    TextEncoder,
+    AbortController,
+    AbortSignal,
+    crypto: globalThis.crypto,
+    console,
+    setTimeout,
+    clearTimeout,
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      fetchCalls.push({ url, init })
+      return new Response(JSON.stringify({ type: 'server-response', rpcId: 'r1', result: { ok: true, value: { items: [] } } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(script, sandbox)
+  const transport = sandbox.__DSH_TRANSPORT__
+  sandbox.__DSH_BROWSER_HOST_HUB__.openLocalAccountStream = async function* (ep, payload) {
+    localStreamCalls.push({ ep, payload })
+    yield { ok: true }
+  }
+
+  // 1. schedule/list and schedule/catalog pass directly to /api/schedule/*
+  for (const ep of ['schedule/list', 'schedule/catalog', 'schedule/create', 'schedule/deliveryLimits', 'mcpManager/probe']) {
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'r1', method: ep, payload: { args: {} } })
+    const resp = await transport.fetch(`http://127.0.0.1:53579/api/${ep}`, { method: 'POST', body })
+    assert.equal(resp.status, 200)
+    assert.equal(fetchCalls.at(-1).url, `http://127.0.0.1:53579/api/${ep}`)
+  }
+
+  // 2. Allowlisted pluginManager/listBundles STILL routes through BFF prefix
+  const bffBody = JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'pluginManager/listBundles', payload: { args: {} } })
+  await transport.fetch('http://127.0.0.1:53579/api/pluginManager/listBundles', { method: 'POST', body: bffBody })
+  assert.equal(fetchCalls.at(-1).url, 'http://127.0.0.1:53579/api/browser-host-hub-rc1/pluginManager/listBundles')
+
+  // 3. Local official streaming endpoints (remoteAccess/follow, mcpManager/watch) route via openLocalAccountStream
+  const items = []
+  for await (const item of transport.openStream('remoteAccess/follow', { args: {} })) items.push(item)
+  assert.equal(items.length, 1)
+  assert.equal(localStreamCalls[0].ep, 'remoteAccess/follow')
+
+  // 4. Unknown / removed endpoints remain strictly rejected
+  assert.throws(
+    () => transport.fetch('http://127.0.0.1:53579/api/antigravityAcp/quota', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'antigravityAcp/quota', payload: { args: {} } }),
+    }),
+    /not allowlisted/,
+  )
+})
