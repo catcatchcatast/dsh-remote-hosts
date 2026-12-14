@@ -5,7 +5,9 @@ export const WEB_021_RUNTIME_VERSION = '0.2.1-rc.2'
 export const WEB_022_RUNTIME_VERSION = '0.2.2-rc.2'
 export const WEB_022_RC3_RUNTIME_VERSION = '0.2.2-rc.3'
 export const WEB_022_RC5_RUNTIME_VERSION = '0.2.2-rc.5'
-export const isWeb022RuntimeVersion = version => version === WEB_022_RUNTIME_VERSION || version === WEB_022_RC3_RUNTIME_VERSION || version === WEB_022_RC5_RUNTIME_VERSION
+export const WEB_030_RC2_RUNTIME_VERSION = '0.3.0-rc.2'
+export const isWeb030RuntimeVersion = version => version === WEB_030_RC2_RUNTIME_VERSION
+export const isWeb022RuntimeVersion = version => version === WEB_022_RUNTIME_VERSION || version === WEB_022_RC3_RUNTIME_VERSION || version === WEB_022_RC5_RUNTIME_VERSION || isWeb030RuntimeVersion(version)
 export const isModernWebRuntimeVersion = version => version === WEB_021_RUNTIME_VERSION || isWeb022RuntimeVersion(version)
 export const isWebRuntimeVersion = version => version === WEB_020_RUNTIME_VERSION || isModernWebRuntimeVersion(version)
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)

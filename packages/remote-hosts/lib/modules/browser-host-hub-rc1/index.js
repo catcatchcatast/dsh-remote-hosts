@@ -18,6 +18,7 @@ import { FILE_PREVIEW_PATH, createFilePreviewHandler } from './file-preview.js'
 import { readBootstrapHostInventory, readInventory, registerHostInventory } from './host-selector.js'
 import { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
 import { createStandardGateway, createStandardGatewayController, registerStandardGateway, resolveStandardGatewayConfig, DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, OFFICIAL_REMOTE_MUX_PATH, tagWorkspaceFrame } from './standard-gateway.js'
+import { attachDeviceHubBridge } from './device-hub-bridge.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { CURRENT_RUNTIME_VERSION, LEGACY_RUNTIME_VERSION, canonicalToBrowserWire, createBrowserStreamEncoder, normalizeRuntimeVersion, upstreamToCanonicalWire, wrapHostCarrier, classifyStreamFailure, markStreamFailure, sanitizeStreamFailure, streamFailureDiagnosticCode } from 'dsh-runtime-interface'
 import { WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from 'dsh-runtime-interface'
@@ -1368,20 +1369,57 @@ export function createBrowserBootstrapScript(options = {}) {
   ]);
   const DIRECT_LOCAL_API_PREFIXES=Object.freeze([
     'account/',
-    'schedule/',
+    'actionCards/',
+    'agentTeams/',
+    'appCast/',
+    'connectorAccounts/',
+    'connectors/',
+    'cotTranslation/',
+    'credentials/',
+    'credentialsController/',
+    'cuaAccess/',
+    'deepseekAccount/',
+    'deepseekChatImport/',
+    'desktopFiles/',
+    'deviceHub/',
+    'directoryPickerController/',
+    'dynamicCordisRunner/',
+    'execHostOption/',
+    'fileReferences/',
+    'fileUploads/',
+    'forgePanel/',
+    'frameForwarding/',
+    'liveshareShares/',
     'mcpManager/',
+    'messageFeedback/',
+    'modelController/',
+    'officePreview/',
+    'pluginEvents/',
+    'pluginInventory/',
     'pluginManager/',
     'pluginMarket/',
+    'pluginRecommendations/',
     'pluginRegistryProbe/',
-    'credentials/',
-    'terminal/',
-    'web/',
     'productAnalytics/',
+    'readAloud/',
     'remoteAccess/',
-    'toolResults/',
+    'remoteConnection/',
+    'remotes/',
+    'schedule/',
+    'sessionAutoResume/',
     'sessionFeedback/',
     'sessionReferenceResolver/',
-    'fileUploads/'
+    'sessionSkillCatalog/',
+    'sessionStatus/',
+    'sessionToolResults/',
+    'settingsController/',
+    'speechController/',
+    'terminal/',
+    'terminalController/',
+    'toolResults/',
+    'userQuestions/',
+    'web/',
+    'workspaceChanges/'
   ]);
   const isDirectLocalApi=endpoint=>typeof endpoint==='string' && DIRECT_LOCAL_API_PREFIXES.some(prefix=>endpoint.startsWith(prefix) && endpoint.length>prefix.length);
   const SELECTOR=${scriptLiteral(HOST_SELECTOR)};
@@ -3515,6 +3553,47 @@ export function apply(ctx, options = {}) {
         child.unref?.()
       }
     : null
+  const officialWebServerTransport = (() => {
+    const WebServerClass = ctx.webServer?.constructor
+    const CordisContext = ctx?.constructor
+    const supportsOfficialTlsWebServer = typeof WebServerClass === 'function'
+      && typeof WebServerClass.prototype?.getOrigin === 'function'
+      && typeof WebServerClass.prototype?.registerFallback === 'function'
+      && typeof WebServerClass.prototype?.registerUpgrade === 'function'
+      && typeof CordisContext === 'function'
+    if (!supportsOfficialTlsWebServer) return null
+    return async ({ host, port, tls, upgradePath, onRequest, onUpgrade }) => {
+      const isolatedCtx = new CordisContext()
+      let fiber
+      try {
+        fiber = isolatedCtx.plugin(WebServerClass, {
+          host,
+          port,
+          ...(tls ? { tls } : {}),
+          compression: 'gzip',
+        })
+        await fiber.await()
+      } catch (err) {
+        console.warn('[dsh-remote-hosts] officialWebServerTransport init failed:', err?.stack || err)
+        try { await fiber?.dispose?.() } catch {}
+        throw err
+      }
+      const ws = isolatedCtx.get?.('webServer')
+      if (!ws || typeof ws.port !== 'number') {
+        try { await fiber.dispose() } catch {}
+        throw new Error('GATEWAY_LISTEN_FAILED')
+      }
+      ws.registerFallback({ auth: 'anonymous', handler: (req, res) => onRequest(req, res) })
+      if (upgradePath) {
+        ws.registerUpgrade({ path: upgradePath, auth: 'anonymous', handler: (req, socket, head) => onUpgrade(req, socket, head) })
+      }
+      return {
+        address: () => ({ address: ws.host, port: ws.port, family: ws.host.includes(':') ? 'IPv6' : 'IPv4' }),
+        close: () => fiber.dispose(),
+      }
+    }
+  })()
+
   const standardGatewayControl = createStandardGatewayController(webRuntime, hub, {
     standardGateway: options.standardGateway,
     upstreamOrigin: options.upstreamOrigin,
@@ -3524,6 +3603,18 @@ export function apply(ctx, options = {}) {
     fileProxyHandler: standardGatewayUpload,
     isCompositeId,
     decodeCompositeId,
+    officialWebServerTransport,
+    getBootstrapToken: origin => {
+      try {
+        const authUrl = runtimeInterface.connection?.authenticatedUrl?.(`${origin}/`)
+        if (typeof authUrl === 'string' && authUrl) {
+          const parsed = new URL(authUrl)
+          const token = parsed.searchParams.get('token')
+          if (token) return token
+        }
+      } catch {}
+      return ''
+    },
     onRestartLocal: typeof localRuntime?.restart === 'function'
       ? () => localRuntime.restart()
       : linuxSystemdRestart,
@@ -3563,6 +3654,7 @@ export function apply(ctx, options = {}) {
           ? upload(request, response) : next()
       }))
       disposers.push(() => { void standardGatewayControl.dispose() })
+      disposers.push(attachDeviceHubBridge(ctx, standardGatewayControl))
       if (options.injectBootstrap !== false) disposers.push(registerBrowserBootstrap({ on: ctx.on?.bind(ctx) }, options))
       // This opt-in is only for a Node-side harness. In production the actual
       // browser gets the hook from the protected script-src route above; do

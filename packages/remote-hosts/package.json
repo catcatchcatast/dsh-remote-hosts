@@ -40,8 +40,7 @@
       "external": [
         "react",
         "react/jsx-runtime",
-        "@deepseek-ai/dsh-client-ui-primitives",
-        "@deepseek-ai/dsh-client-store"
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   },
@@ -52,9 +51,9 @@
     "ws": "8.21.3"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.1.0",
-    "@deepseek-ai/dsh-host-directory-picker-browse": "0.2.2-rc.5",
-    "@deepseek-ai/dsh-client-ui-directory-picker-browse": "0.2.2-rc.5",
+    "@deepseek-ai/cordis": "4.1.0 || ^4.2.0",
+    "@deepseek-ai/dsh-host-directory-picker-browse": "0.2.2-rc.5 || 0.3.0-rc.2",
+    "@deepseek-ai/dsh-client-ui-directory-picker-browse": "0.2.2-rc.5 || 0.3.0-rc.2",
     "dsh-runtime-interface": "0.1.0-rc.2"
   },
   "devDependencies": {

@@ -500,6 +500,8 @@ export function createStandardGateway(options = {}) {
     isRestartAvailable = null,
     bffOptions = {},
     streamOptions = {},
+    officialWebServerTransport = null,
+    onDevicesChanged = null,
   } = options
   const resolveLocalVersion = typeof getLocalRuntimeVersion === 'function'
     ? getLocalRuntimeVersion
@@ -527,12 +529,17 @@ export function createStandardGateway(options = {}) {
     authFile: resolvedAuthFile,
     auditLogFile: resolvedAuthFile ? auditLogFile : '',
     secureCookie: tlsEnabled,
+    onDevicesChanged,
   })
   const upstreamCookieBridge = createUpstreamCookieBridge({
     upstreamOrigin: () => upstreamUrl.origin,
-    getBootstrapToken: typeof getBootstrapToken === 'function'
-      ? getBootstrapToken
-      : origin => readLocalBootstrapToken(origin),
+    getBootstrapToken: async origin => {
+      if (typeof getBootstrapToken === 'function') {
+        const token = await getBootstrapToken(origin)
+        if (token) return token
+      }
+      return readLocalBootstrapToken(origin)
+    },
   })
 
   const gatewayHub = createGatewayHubAdapter(hub, { perHost, decodeCompositeId, tagRemoteWorkspaces })
@@ -847,23 +854,7 @@ export function createStandardGateway(options = {}) {
     })
   }
 
-  const server = tlsEnabled
-    ? https.createServer({ cert: tlsCreds.cert, key: tlsCreds.key, minVersion: 'TLSv1.2' }, requestListener)
-    : http.createServer(requestListener)
-
-  const openSockets = new Set()
-  server.on('connection', sock => {
-    openSockets.add(sock)
-    sock.once('close', () => openSockets.delete(sock))
-  })
-  server.on('secureConnection', sock => {
-    openSockets.add(sock)
-    sock.once('close', () => openSockets.delete(sock))
-  })
-
-  const stopTlsWatch = tlsEnabled ? watchTlsContext(server, { certFile: tlsCertFile, keyFile: tlsKeyFile }) : null
-
-  server.on('upgrade', async (request, socket, head) => {
+  const handleUpgradeRequest = async (request, socket, head) => {
     let pathname = '/'
     try { pathname = new URL(request.url ?? '/', tlsEnabled ? 'https://127.0.0.1' : 'http://127.0.0.1').pathname } catch {
       rejectUpgrade(socket, 400, 'bad request')
@@ -924,12 +915,76 @@ export function createStandardGateway(options = {}) {
         passthrough,
       })
     })
+  }
+
+  const canUseOfficialTransport = typeof officialWebServerTransport === 'function'
+    && net.isIP(host) !== 0
+    && host !== '0.0.0.0'
+    && host !== '::'
+    && host !== '::0'
+    && host !== '::ffff:0.0.0.0'
+
+  if (canUseOfficialTransport) {
+    let officialInstance = null
+    let closed = false
+    return {
+      server: null,
+      protocol: tlsEnabled ? 'https' : 'http',
+      transport: 'official-webserver',
+      authStore,
+      address() { return officialInstance?.address?.() ?? null },
+      async listen() {
+        officialInstance = await officialWebServerTransport({
+          host,
+          port,
+          tls: tlsEnabled ? { certFile: tlsCertFile, keyFile: tlsKeyFile } : undefined,
+          upgradePath: OFFICIAL_REMOTE_MUX_PATH,
+          onRequest: requestListener,
+          onUpgrade: handleUpgradeRequest,
+        })
+        return officialInstance.address()
+      },
+      async close() {
+        if (closed) return
+        closed = true
+        for (const client of webSocketServer.clients) {
+          try { client.terminate() } catch {}
+        }
+        try { webSocketServer.close() } catch {}
+        const inst = officialInstance
+        officialInstance = null
+        if (inst) {
+          try { await inst.close() } catch {}
+        }
+      },
+    }
+  }
+
+  const server = tlsEnabled
+    ? https.createServer({ cert: tlsCreds.cert, key: tlsCreds.key, minVersion: 'TLSv1.2' }, requestListener)
+    : http.createServer(requestListener)
+
+  const openSockets = new Set()
+  server.on('connection', sock => {
+    openSockets.add(sock)
+    sock.once('close', () => openSockets.delete(sock))
+  })
+  server.on('secureConnection', sock => {
+    openSockets.add(sock)
+    sock.once('close', () => openSockets.delete(sock))
+  })
+
+  const stopTlsWatch = tlsEnabled ? watchTlsContext(server, { certFile: tlsCertFile, keyFile: tlsKeyFile }) : null
+
+  server.on('upgrade', (request, socket, head) => {
+    void handleUpgradeRequest(request, socket, head)
   })
 
   let closed = false
   return {
     server,
     protocol: tlsEnabled ? 'https' : 'http',
+    transport: 'node-http',
     authStore,
     address() { return server.address() },
     listen() {
@@ -1012,12 +1067,19 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
   let active = null
   let disposed = false
   let pendingOp = Promise.resolve()
+  const deviceListeners = new Set()
+  const emitDevicesChanged = () => {
+    for (const listener of [...deviceListeners]) {
+      try { listener() } catch {}
+    }
+  }
 
   const snapshot = () => ({
     enabled: desired.enabled,
     host: desired.host,
     port: desired.port,
     protocol: (desired.tlsCertFile && desired.tlsKeyFile) ? 'https' : 'http',
+    transport: active?.transport ?? (typeof options.officialWebServerTransport === 'function' ? 'official-webserver' : 'node-http'),
     tagRemoteWorkspaces: desired.tagRemoteWorkspaces,
     tlsCertFile: desired.tlsCertFile || undefined,
     tlsKeyFile: desired.tlsKeyFile || undefined,
@@ -1114,6 +1176,8 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
         isRestartAvailable: options.isRestartAvailable,
         bffOptions: options.bffOptions,
         streamOptions: options.streamOptions,
+        officialWebServerTransport: options.officialWebServerTransport,
+        onDevicesChanged: emitDevicesChanged,
       })
       const addr = await candidate.listen()
       if (disposed) {
@@ -1129,6 +1193,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
       boundPort = typeof addr === 'object' && addr ? addr.port : port
       state = 'listening'
       lastError = null
+      emitDevicesChanged()
       return snapshot()
     } catch (error) {
       try { await candidate?.close() } catch {}
@@ -1167,6 +1232,13 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     snapshot,
     ready: initialReady,
     getActiveGateway() { return active },
+    getAuthStore() { return active?.authStore ?? null },
+    status() { return snapshot() },
+    onDevicesChanged(listener) {
+      if (typeof listener !== 'function') return () => {}
+      deviceListeners.add(listener)
+      return () => { deviceListeners.delete(listener) }
+    },
     createPairingCode(opts) {
       if (!active?.authStore) throw new Error('GATEWAY_UNAVAILABLE')
       return active.authStore.createPairingCode(opts)

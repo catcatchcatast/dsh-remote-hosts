@@ -1,7 +1,16 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { createElement, useSyncExternalStore } from 'react'
 import { MenuItemButton, IconFolderOpenOutlineRegular, IconRightUpOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+
+function createSnapshotStore(initial) {
+  let value = initial
+  const listeners = new Set()
+  return {
+    getSnapshot: () => value,
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    set(next) { if (Object.is(value, next)) return; value = next; for (const listener of [...listeners]) listener() },
+  }
+}
 
 const NS = 'remote-hosts.file-tab-menu'
 

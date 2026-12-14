@@ -10,8 +10,10 @@ import {wrapHostCarrier,scopeProjection} from '../packages/runtime-interface/src
 const endpoint='agentTeams/setEnabled'
 const sdk=process.env.DSH_OFFICIAL_021_ROOT
 const require=createRequire(sdk+'/node_modules/@deepseek-ai/dsh/package.json')
-const descriptor=require('@deepseek-ai/dsh-agent-team/typert').TYPERT.invocations.find(x=>x.namespace+'/'+x.method===endpoint)
-const subagentSource=fs.readFileSync(sdk+'/node_modules/@deepseek-ai/dsh-client-ui-subagent/lib/client.js','utf8')
+const pnpmReq=fs.existsSync(sdk+'/node_modules/.pnpm/node_modules')?createRequire(sdk+'/node_modules/.pnpm/node_modules/package.json'):null
+const resolveSdkPkg=spec=>{try{return require.resolve(spec)}catch{return pnpmReq?pnpmReq.resolve(spec):sdk+'/node_modules/'+spec}}
+const descriptor=require(resolveSdkPkg('@deepseek-ai/dsh-agent-team/typert')).TYPERT.invocations.find(x=>x.namespace+'/'+x.method===endpoint)
+const subagentSource=fs.readFileSync(resolveSdkPkg('@deepseek-ai/dsh-client-ui-subagent/client'),'utf8')
 const team={enabled:true,tasks:[{id:'task-1',revision:2,subject:'same child',description:'opaque',status:'pending',ownerId:'child',ownerName:'worker',blockedBy:['task-0'],writeScopes:['src/child'],ready:false,writeScopeWarnings:[]}],failure:undefined}
 const block=()=>({kind:'sequenced',asOfSeq:7,values:{agentTeam:structuredClone(team),subagentCatalog:[{id:'child',mode:'continuable',label:'worker'}],inbox:{'next-turn':[{id:'message-1',role:'user',content:[]}],'next-step':[]}}})
 function fixture({failure=false,afterWrite=false}={}){
@@ -89,9 +91,16 @@ function officialDirectoryConsumer(parent,projection,host){
  const a=subagentSource.indexOf('async prepareCatalog(parentSessionId){'),b=subagentSource.indexOf(',refreshProjection(parentSessionId)',a)
  assert(a>=0&&b>a,'official prepareCatalog anchor')
  const actions=new Function('ctx','return ({'+subagentSource.slice(a,b)+'})')(ctx)
- const k=subagentSource.indexOf('const catalogs=(0,react.useMemo)(()=>{return '),j=subagentSource.indexOf('},[projections,summaries,statuses]);',k)
- assert(k>=0&&j>k,'official catalog status anchor')
- const catalogs=new Function('projections','summaries','statuses',subagentSource.slice(k+'const catalogs=(0,react.useMemo)(()=>{'.length,j))(state.projectionsBySession,state.byId,new Map([[child,{running:true}]]))
+ const k=subagentSource.indexOf('const catalogs=(0,react.useMemo)(()=>{return '),j=k>=0?subagentSource.indexOf('},[projections,summaries,statuses]);',k):-1
+ let catalogs
+ if(k>=0&&j>k){
+  catalogs=new Function('projections','summaries','statuses',subagentSource.slice(k+'const catalogs=(0,react.useMemo)(()=>{'.length,j))(state.projectionsBySession,state.byId,new Map([[child,{running:true}]]))
+ }else{
+  const runAt=subagentSource.indexOf('function isRunning('),runEnd=subagentSource.indexOf('}function ',runAt)+1
+  const drvAt=subagentSource.indexOf('function deriveCatalogs('),drvEnd=subagentSource.indexOf('}function ',drvAt)+1
+  assert(runAt>=0&&runEnd>runAt&&drvAt>=0&&drvEnd>drvAt,'official catalog status anchor')
+  catalogs=new Function('projections','summaries','statuses',subagentSource.slice(runAt,runEnd)+';'+subagentSource.slice(drvAt,drvEnd)+';return deriveCatalogs(projections,summaries,statuses);')(state.projectionsBySession,state.byId,new Map([[child,{running:true}]]))
+ }
  const openAt=subagentSource.indexOf('const open=()=>{if(external)return;openChild('),openEnd=subagentSource.indexOf(';const handleKey=',openAt)
  assert(openAt>=0&&openEnd>openAt,'official open member anchor')
  const entry=catalogs[parent].entries[0]

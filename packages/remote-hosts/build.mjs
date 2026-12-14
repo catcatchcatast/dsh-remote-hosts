@@ -53,7 +53,7 @@ await build({
   entry: { client: path.join(root, 'src/client.js') }, outDir: path.join(root, 'lib'),
   format: ['cjs'], platform: 'browser', target: 'es2022', dts: false,
   minify: true, sourcemap: true, clean: false,
-  deps: { neverBundle: ['@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-store', 'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis', 'dsh-runtime-interface', '@deepseek-ai/dsh-client-locale/client', '@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-client-ui-slots'] },
+  deps: { neverBundle: ['@deepseek-ai/dsh-client-ui-primitives', 'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis', 'dsh-runtime-interface', '@deepseek-ai/dsh-client-locale/client', '@deepseek-ai/dsh-client-ui-settings', '@deepseek-ai/dsh-client-ui-slots'] },
   define: { 'process.env.NODE_ENV': JSON.stringify('production') },
   outputOptions: {
     entryFileNames: 'client.js',

@@ -35,7 +35,7 @@ export function apply(ctx) {
     storeFile: storePath(),
     helperReadable,
     control,
-    standardGatewayControl: () => ctx.get?.('standardGatewayControl') ?? ctx.root?.get?.('standardGatewayControl') ?? ctx.standardGatewayControl,
+    standardGatewayControl: () => ctx.get?.('standardGatewayControl'),
     localRuntime: ctx.runtimeInterface.localRuntime,
     localRestartFallback: process.platform === 'linux' ? linuxSystemdRestart : undefined,
     diagnostics: ctx.runtimeInterface.diagnostics,

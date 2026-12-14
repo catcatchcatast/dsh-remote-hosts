@@ -1,6 +1,6 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 /** Workspace protocol and identity conversion; Hub aggregates the stable pins list. */
-import { WEB_022_RC5_RUNTIME_VERSION, isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
+import { WEB_022_RC5_RUNTIME_VERSION, isWeb030RuntimeVersion, isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const invalid = message => { throw Object.assign(new Error(message), { code: 'runtime-interface/invalid-stream' }) }
 const ids = value => {
@@ -14,7 +14,7 @@ export const OFFICE_GENERATION_ENDPOINTS = Object.freeze(['officeToPdf/generatio
 export const OFFICE_TO_PDF_ENDPOINTS = Object.freeze([...OFFICE_RENDER_ENDPOINTS, ...OFFICE_GENERATION_ENDPOINTS])
 export const WORKSPACE_BINARY_ENDPOINTS = Object.freeze(['workspaceFiles/readBytes', ...OFFICE_RENDER_ENDPOINTS])
 export function officeUpstreamEndpoint(endpoint, version) {
-  const useKit = version === WEB_022_RC5_RUNTIME_VERSION
+  const useKit = version === WEB_022_RC5_RUNTIME_VERSION || isWeb030RuntimeVersion(version)
   if (OFFICE_RENDER_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/render' : 'officeToPdf/render'
   if (OFFICE_GENERATION_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/generation' : 'officeToPdf/generation'
   return endpoint

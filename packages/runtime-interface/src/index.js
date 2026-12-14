@@ -24,8 +24,8 @@ export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_EN
 export { createWorkspaceFileReader, cachedWorkspaceResponse } from './workspace-file-reader.js'
 export { convertPreviewVideo, convertPreviewOffice } from './preview-conversion.js'
 // Public change history: docs/PUBLIC-CHANGES.md
-import { WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, isWeb022RuntimeVersion, isModernWebRuntimeVersion, isWebRuntimeVersion, toolResultEvent, canonicalControl, canonicalControlFrames, browserControl, readLegacyProjections, legacyJobRows } from './web-020.js'
-export { WEB_020_RUNTIME_VERSION, isWeb022RuntimeVersion, canonicalControlFrames, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from './web-020.js'
+import { WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb022RuntimeVersion, isModernWebRuntimeVersion, isWebRuntimeVersion, toolResultEvent, canonicalControl, canonicalControlFrames, browserControl, readLegacyProjections, legacyJobRows } from './web-020.js'
+export { WEB_020_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb022RuntimeVersion, canonicalControlFrames, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from './web-020.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { createHostInteractionSource, createInteractionPeerClient, registerHostInteractionProtocol } from './host-interactions.js'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -47,6 +47,7 @@ import { createForkInboxIsolationPort } from './fork-inbox-isolation.js'
 import { MobileAssistantStream } from './mobile-assistant-stream.js'
 import { bindManagementConnection } from './management-binding.js'
 import { createLocalRuntimeRestart } from './local-runtime-restart.js'
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { normalizeManagedRuntimeDescriptor, readManagedRuntimeDescriptor } from './managed-runtime-launcher.mjs'
 
 export { createLocalRuntimeRestart } from './local-runtime-restart.js'
@@ -103,7 +104,7 @@ export const HISTORY_EPOCH_CAPABILITY = 'history-epoch-v1'
 export const HISTORY_EPOCH_HEADER = 'x-dsh-history-epoch'
 export const LEGACY_HISTORY_EPOCH = 'legacy'
 
-const SUPPORTED_RUNTIME_VERSIONS = new Set([LEGACY_RUNTIME_VERSION, CURRENT_RUNTIME_VERSION, WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION])
+const SUPPORTED_RUNTIME_VERSIONS = new Set([LEGACY_RUNTIME_VERSION, CURRENT_RUNTIME_VERSION, WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION])
 const SESSION_METHODS = Object.freeze(['attachment', 'cancel', 'canOpenWorkspacePath', 'control', 'create', 'follow', 'fork', 'list', 'modelCatalog', 'page', 'events', 'prompt', 'rename', 'search', 'selectModel', 'updateQueue', 'projections'])
 const CONNECTION_METHODS = Object.freeze(['authenticatedUrl', 'requestRejection'])
 const SUBAGENT_METHODS = Object.freeze(['remoteExportList', 'prompt', 'interruptByParent'])
@@ -1118,7 +1119,7 @@ export class RuntimeInterface {
   #localBootstrapEndpoint
   #registerHostInteractions
   #mobileAssistant = new MobileAssistantStream()
-  constructor({ sessionController, sessionQuery, workspaceController, jobController, connection, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, thinkingTranslation, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
+  constructor({ sessionController, sessionQuery, workspaceController, jobController, connection, resolveEntryUrl, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, thinkingTranslation, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
     this.diagnostics = diagnostics ?? createDiagnosticJournal()
     this.#version = normalizeRuntimeVersion(upstreamVersion)
     this.#historyEpoch = historyEpoch
@@ -1138,10 +1139,49 @@ export class RuntimeInterface {
     }])))
     this.workspace = canonicalWorkspacePort(workspaceController, this.#version, this.#hostId)
     this.sessionPersistence = createSessionPersistencePort({ service: sessionPersistence, ErrorType: RuntimeInterfaceError })
+    const normalizeAdmitRequest = request => {
+      if (!isRecord(request)) return request
+      const rawUrl = request.url
+      if (typeof rawUrl === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)) {
+        const host = typeof request.headers?.host === 'string' && request.headers.host ? request.headers.host : '127.0.0.1'
+        const proto = request.socket?.encrypted ? 'https:' : 'http:'
+        try {
+          return {
+            headers: request.headers ?? {},
+            method: request.method,
+            url: new URL(rawUrl, `${proto}//${host}`).href,
+            transport: request.transport ?? 'http',
+            signal: request.signal,
+            socket: request.socket,
+          }
+        } catch {}
+      }
+      return request
+    }
+    const rawConnection = (cordisSymbols?.original && connection != null)
+      ? (connection[cordisSymbols.original] ?? connection)
+      : connection
+    const baseConnectionPort = createPort(rawConnection, CONNECTION_METHODS, 'connection')
     this.connection = Object.freeze({
-      ...createPort(connection, CONNECTION_METHODS, 'connection'),
+      ...baseConnectionPort,
+      authenticatedUrl(baseUrl) {
+        if (typeof rawConnection?.authenticatedUrl === 'function') return rawConnection.authenticatedUrl(baseUrl)
+        if (typeof resolveEntryUrl === 'function') {
+          const url = resolveEntryUrl(baseUrl)
+          if (typeof url === 'string' && url.length > 0) return url
+        }
+        throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'authenticatedUrl is unavailable on the official runtime', { method: 'authenticatedUrl' })
+      },
+      requestRejection(request) {
+        if (typeof rawConnection?.requestRejection === 'function') return rawConnection.requestRejection(request)
+        if (typeof rawConnection?.admit === 'function') {
+          const admission = rawConnection.admit(normalizeAdmitRequest(request))
+          return 'rejection' in admission ? admission.rejection : undefined
+        }
+        throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'requestRejection is unavailable on the official runtime', { method: 'requestRejection' })
+      },
       ownerRequestRejection(request) {
-        const admission = connection.admit(request)
+        const admission = rawConnection.admit(normalizeAdmitRequest(request))
         return 'rejection' in admission ? admission.rejection : admission.peer.principal.kind === 'owner' ? undefined : 403
       },
     })
@@ -1263,6 +1303,12 @@ export async function apply(ctx, options = {}) {
     workspaceController: ctx.workspaceController,
     jobController: ctx.get?.('jobController'),
     connection: ctx.connection,
+    resolveEntryUrl(baseUrl) {
+      if (typeof ctx.emit !== 'function' || !ctx.webServer) return undefined
+      const entries = []
+      ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries)
+      return entries.find(entry => typeof entry?.url === 'string' && entry.url.length > 0)?.url
+    },
     typertGateway: ctx.typertGateway,
     managementBinding: bindManagementConnection(ctx, ctx.connection, config.upstreamVersion),
     diagnostics: createDiagnosticJournal({ file: join(process.env.DSH_HOME?.trim() || join(homedir(), ".dsh"), "diagnostics", `remote-hosts-${ctx.webServer.port}.jsonl`) }),

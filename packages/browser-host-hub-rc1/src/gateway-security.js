@@ -258,7 +258,14 @@ export function createGatewayAuthStore(options = {}) {
     rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
     rateLimitLockMs = DEFAULT_RATE_LIMIT_LOCK_MS,
     sessionTtlMs = DEFAULT_SESSION_TTL_MS,
+    onDevicesChanged = null,
   } = options
+
+  function notifyDevicesChanged() {
+    if (typeof onDevicesChanged === 'function') {
+      try { onDevicesChanged() } catch {}
+    }
+  }
 
   let cachedFileMtime = -1
   let cachedDevices = {}
@@ -393,6 +400,16 @@ export function createGatewayAuthStore(options = {}) {
       const devices = loadDevices()
       return Object.values(devices).some(d => d && !d.revokedAt && typeof d.secretHash === 'string')
     },
+    listDevices() {
+      const devices = loadDevices()
+      return Object.entries(devices).map(([deviceId, entry]) => ({
+        deviceId,
+        label: entry?.label || deviceId,
+        scope: entry?.scope === 'peer' ? 'peer' : 'client',
+        createdAt: typeof entry?.createdAt === 'number' ? entry.createdAt : undefined,
+        revokedAt: entry?.revokedAt ?? null,
+      }))
+    },
     checkRateLimit,
     recordAuthFailure,
     audit,
@@ -432,6 +449,7 @@ export function createGatewayAuthStore(options = {}) {
         revokedAt: null,
       }
       await saveDevices(devices)
+      notifyDevicesChanged()
       const device = { deviceId: entry.deviceId, label: entry.label, scope: entry.scope }
       const setCookie = mintSessionCookie(device, ip)
       audit({ event: 'device_paired', remoteIp: ip, tsNode: identity?.nodeName || '', deviceId: device.deviceId, scope: device.scope })
@@ -443,6 +461,7 @@ export function createGatewayAuthStore(options = {}) {
       devices[deviceId] = { ...devices[deviceId], revokedAt: Date.now() }
       await saveDevices(devices)
       for (const [sid, rec] of sessions) if (rec.deviceId === deviceId) sessions.delete(sid)
+      notifyDevicesChanged()
       audit({ event: 'device_revoked', deviceId })
       return true
     },

@@ -1,5 +1,6 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { join } from 'node:path'
+import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { FsError } from '@deepseek-ai/dsh-fs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -93,8 +94,29 @@ function targetValue(target) {
 }
 
 function requestRejection(connection, request) {
-  if (typeof connection?.requestRejection !== 'function') throw unavailable('connection authentication')
-  return connection.requestRejection(request)
+  const raw = (cordisSymbols?.original && connection != null) ? (connection[cordisSymbols.original] ?? connection) : connection
+  if (typeof raw?.requestRejection === 'function') return raw.requestRejection(request)
+  if (typeof raw?.admit === 'function') {
+    let normalized = request
+    const rawUrl = request?.url
+    if (typeof rawUrl === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)) {
+      const host = typeof request.headers?.host === 'string' && request.headers.host ? request.headers.host : '127.0.0.1'
+      const proto = request.socket?.encrypted ? 'https:' : 'http:'
+      try {
+        normalized = {
+          headers: request.headers ?? {},
+          method: request.method,
+          url: new URL(rawUrl, `${proto}//${host}`).href,
+          transport: request.transport ?? 'http',
+          signal: request.signal,
+          socket: request.socket,
+        }
+      } catch {}
+    }
+    const admission = raw.admit(normalized)
+    return 'rejection' in admission ? admission.rejection : undefined
+  }
+  throw unavailable('connection authentication')
 }
 
 function withConnectionAuth(connection, handler) {
