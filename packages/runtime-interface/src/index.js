@@ -738,7 +738,12 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
       const state = makeState(); state.sessionHistory = HISTORY_ENDPOINTS.has(endpoint)
       if (!isWebRuntimeVersion(version) && endpoint === 'session/projections') return { ok: true, value: await readLegacyProjections(carrier, mapRequest(endpoint, canonicalRequest)?.args?.request, signal) }
       if (!isWebRuntimeVersion(version) && endpoint.startsWith('job/')) throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'This host has no independent job output or kill interface', { endpoint })
-      return mapResult(endpoint, await carrier.call(endpoint, mapRequest(endpoint, canonicalRequest), signal), state)
+      const upstreamEndpoint = (endpoint === 'models/catalog' && !isWeb030RuntimeVersion(version))
+        ? 'session/modelCatalog'
+        : (endpoint === 'session/modelCatalog' && isWeb030RuntimeVersion(version))
+          ? 'models/catalog'
+          : endpoint
+      return mapResult(endpoint, await carrier.call(upstreamEndpoint, mapRequest(endpoint, canonicalRequest), signal), state)
     },
     async *open(endpoint, canonicalRequest, signal, { diagnosticOwner = 'interface', batchedControl = false } = {}) {
       assertCapability(endpoint)
@@ -868,8 +873,8 @@ function withoutCachedListWatermarks(result, version) {
   }) }
 }
 
-function canonicalSessionPort(service, version, hostId, mobileAssistant, sessionQuery) {
-  return createPort(service, SESSION_METHODS, 'sessionController', (method, value, args) => {
+function canonicalSessionPort(service, version, hostId, mobileAssistant, sessionQuery, modelController) {
+  const base = createPort(service, SESSION_METHODS, 'sessionController', (method, value, args) => {
     const endpoint = `session/${method}`
     const adapter = canonicalAdapter(version, endpoint, hostId)
     if (method === 'follow') {
@@ -928,6 +933,18 @@ function canonicalSessionPort(service, version, hostId, mobileAssistant, session
     return method === 'follow'
       ? [prepareSessionFollowRequest(args[0], version, { forceAssistantStream: version !== LEGACY_RUNTIME_VERSION }), ...args.slice(1)]
       : args
+  })
+  if (typeof service?.modelCatalog === 'function' || modelController === undefined) return base
+  return Object.freeze({
+    ...base,
+    modelCatalog(...args) {
+      const controller = typeof modelController === 'function' ? modelController() : modelController
+      if (typeof controller?.catalog !== 'function') {
+        throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'modelCatalog is unavailable on the official runtime', { method: 'modelCatalog' })
+      }
+      const adapter = canonicalAdapter(version, 'models/catalog', hostId)
+      return mapReturnedValue(controller.catalog(...args), result => upstreamToCanonicalWire(result, { hostId, upstreamVersion: version, endpoint: 'models/catalog', adapter }))
+    },
   })
 }
 
@@ -1116,14 +1133,14 @@ export class RuntimeInterface {
   #localBootstrapEndpoint
   #registerHostInteractions
   #mobileAssistant = new MobileAssistantStream()
-  constructor({ sessionController, sessionQuery, workspaceController, jobController, connection, resolveEntryUrl, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
+  constructor({ sessionController, modelController, sessionQuery, workspaceController, jobController, connection, resolveEntryUrl, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
     this.diagnostics = diagnostics ?? createDiagnosticJournal()
     this.#version = normalizeRuntimeVersion(upstreamVersion)
     this.#historyEpoch = historyEpoch
     this.#hostId = assertBoundedString(hostId, 'hostId', 256)
     // These are canonical business ports. No caller receives an official
     // controller, packed chunk row, or version-specific surface boundary.
-    this.session = canonicalSessionPort(sessionController, this.#version, this.#hostId, this.#mobileAssistant, sessionQuery)
+    this.session = canonicalSessionPort(sessionController, this.#version, this.#hostId, this.#mobileAssistant, sessionQuery, modelController)
     this.mobileHost = mobileHost ?? createMobileHostPort({ agentPresets, directoryPickerController, agents, agentDefaultModel })
     this.subscriptions = subscriptions
     this.forkInboxIsolation = forkInboxIsolation
@@ -1295,6 +1312,7 @@ export async function apply(ctx, options = {}) {
   const appExit = ctx.get?.('appExit')
   const runtimeInterface = createRuntimeInterface({
     sessionController: ctx.sessionController,
+    modelController: () => ctx.get?.('modelController'),
     sessionQuery: () => ctx.get?.('sessionQuery'),
     workspaceController: ctx.workspaceController,
     jobController: ctx.get?.('jobController'),

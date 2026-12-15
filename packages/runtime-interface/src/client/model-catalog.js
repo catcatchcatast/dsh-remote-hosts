@@ -80,7 +80,7 @@ function hostCatalog(rpc, hostId) {
       store.set({ ...state, status: 'loading', error: null })
       const operation = Promise.resolve().then(() => {
         controller.signal.throwIfAborted()
-        return rpc.call('/api', 'session/modelCatalog', { args: {}, __hostId: hostId }, controller.signal)
+        return rpc.call('/api', 'models/catalog', { args: {}, __hostId: hostId }, controller.signal)
       })
         .then(response => {
           const value = response?.value

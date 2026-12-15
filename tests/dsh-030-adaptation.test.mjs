@@ -12,10 +12,12 @@ import {
   resolveInstalledRuntimeConfig,
   createRuntimeInterface,
   officeUpstreamEndpoint,
+  wrapHostCarrier,
 } from '../packages/runtime-interface/src/index.js'
 import { adminCatalogResult } from '../packages/runtime-interface/src/admin-catalog-wire.js'
 import { bindAgentPresetTargets } from '../packages/runtime-interface/src/client/agent-presets.js'
-import { createBrowserBootstrapScript, createBrowserHostHub, handleBffRequest } from '../packages/browser-host-hub-rc1/src/index.js'
+import { bindHostModelCatalogs } from '../packages/runtime-interface/src/client/model-catalog.js'
+import { createBrowserBootstrapScript, createBrowserHostHub, handleBffRequest, HOST_RPC_ALLOWLIST } from '../packages/browser-host-hub-rc1/src/index.js'
 import { createFilePreviewHandler, FILE_PREVIEW_PATH } from '../packages/browser-host-hub-rc1/src/file-preview.js'
 import { createStandardGateway } from '../packages/browser-host-hub-rc1/src/standard-gateway.js'
 import { createGatewayAuthStore } from '../packages/browser-host-hub-rc1/src/gateway-security.js'
@@ -533,5 +535,135 @@ test('0.3.0 seam #5: agent-presets shadows conversation.input.left and admin-cat
   assert.equal(catalogRes.ok, true)
   assert.equal(catalogRes.value.defaultPreset, 'default')
 })
+
+test('0.3.0 seam #6: models/catalog, permissionPresets/set, subagents/selectModelByUser, and cross-version model catalog translation', async () => {
+  for (const ep of ['models/catalog', 'permissionPresets/set', 'subagents/selectModelByUser', 'subagents/interruptByUser', 'workspace/archiveAllSessions', 'agentPresets/composed', 'goals/get']) {
+    assert.equal(HOST_RPC_ALLOWLIST.includes(ep), true, `${ep} must be in HOST_RPC_ALLOWLIST`)
+  }
+  const bootstrapJs = createBrowserBootstrapScript({ hosts: [{ hostId: 'local', label: 'Local' }] })
+  assert.equal(bootstrapJs.includes("'models/'"), true, 'models/ must be in DIRECT_LOCAL_API_PREFIXES')
+
+  // 1. wrapHostCarrier translates models/catalog <-> session/modelCatalog across 0.3.0 and 0.2.2 hosts
+  const calls030 = []
+  const carrier030 = wrapHostCarrier({
+    hostId: 'home',
+    upstreamVersion: '0.3.0-rc.2',
+    carrier: {
+      async call(ep, payload) { calls030.push({ ep, payload }); return { ok: true, value: { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] } } },
+      async *open() {},
+    },
+  })
+  const calls022 = []
+  const carrier022 = wrapHostCarrier({
+    hostId: 'legacy',
+    upstreamVersion: '0.2.2-rc.5',
+    carrier: {
+      async call(ep, payload) { calls022.push({ ep, payload }); return { ok: true, value: { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] } } },
+      async *open() {},
+    },
+  })
+  await carrier030.call('session/modelCatalog', { args: {} })
+  assert.equal(calls030[0].ep, 'models/catalog')
+  await carrier022.call('models/catalog', { args: {} })
+  assert.equal(calls022[0].ep, 'session/modelCatalog')
+
+  // 2. RuntimeInterface.session.modelCatalog delegates to modelController.catalog on 0.3.0-rc.2
+  const ri = createRuntimeInterface({
+    upstreamVersion: '0.3.0-rc.2',
+    sessionController: {},
+    modelController: () => ({ async catalog() { return { default: { provider: 'deepseek-official', model: 'deepseek-chat' }, routableProviders: ['deepseek-official'], groups: [], failures: [] } } }),
+    workspaceController: {},
+    connection: { browserPeer: {}, admit: () => ({ rejection: 401 }), createSharedFetchHandler: () => ({ fetch: async () => new Response('{}') }) },
+    typertGateway: { handle: () => {} },
+    subagents: {},
+    commands: {},
+    goals: {},
+    agentPresets: {},
+    sessionPersistence: { readHeader: () => null },
+  })
+  const mobileCatalog = await ri.session.modelCatalog()
+  assert.equal(mobileCatalog.default.model, 'deepseek-chat')
+
+  // 3. BrowserHostHub routes models/catalog, permissionPresets/set, subagents/selectModelByUser, subagents/interruptByUser, workspace/archiveAllSessions
+  const peerCalls = []
+  const peerCarrier = {
+    upstreamVersion: '0.3.0-rc.2',
+    async call(ep, payload) {
+      peerCalls.push({ ep, payload })
+      if (ep === 'models/catalog') return { ok: true, value: { default: { provider: 'antigravity', model: 'gemini-4-neon' }, routableProviders: ['antigravity'], groups: [], failures: [] } }
+      if (ep === 'workspace/archiveAllSessions') return { ok: true, value: { newlyArchivedSessionIds: ['s-1', 's-2'] } }
+      return { ok: true, value: undefined }
+    },
+    async *open() {},
+  }
+  const hub = createBrowserHostHub({
+    browserVersion: '0.3.0-rc.2',
+    perHost: new Map([
+      ['local', { carrier: { upstreamVersion: '0.3.0-rc.2', async call() { return { ok: true, value: {} } }, async *open() {} }, label: 'Local' }],
+      ['home', { carrier: peerCarrier, label: 'Home' }],
+    ]),
+  })
+  const mc = await hub.call('models/catalog', { args: {}, __hostId: 'home' })
+  assert.equal(mc.ok, true)
+  assert.equal(mc.value.default.provider, 'antigravity')
+
+  const pp = await hub.call('permissionPresets/set', { args: { request: { sessionId: 's-1__home', preset: 'full' } } })
+  assert.equal(pp.ok, true)
+  assert.equal(peerCalls.at(-1).ep, 'permissionPresets/set')
+  assert.equal(peerCalls.at(-1).payload.args.request.sessionId, 's-1')
+
+  const sm = await hub.call('subagents/selectModelByUser', { args: { request: { childSessionId: 'c-1__home', provider: 'antigravity', model: 'gemini-4-neon' } } })
+  assert.equal(sm.ok, true)
+  assert.equal(peerCalls.at(-1).ep, 'subagents/selectModelByUser')
+  assert.equal(peerCalls.at(-1).payload.args.request.childSessionId, 'c-1')
+
+  const intr = await hub.call('subagents/interruptByUser', { args: { childSessionId: 'c-1__home' } })
+  assert.equal(intr.ok, true)
+  assert.equal(peerCalls.at(-1).ep, 'subagents/interruptByUser')
+  assert.equal(peerCalls.at(-1).payload.args.childSessionId, 'c-1')
+
+  const arch = await hub.call('workspace/archiveAllSessions', { args: { request: { workspaceId: 'w-1__home' } } })
+  assert.equal(arch.ok, true)
+  assert.deepEqual(arch.value.newlyArchivedSessionIds, ['s-1__home', 's-2__home'])
+  assert.equal(peerCalls.at(-1).payload.args.request.workspaceId, 'w-1')
+
+  // 4. bindHostModelCatalogs requests models/catalog (not legacy session/modelCatalog)
+  const rpcCalls = []
+  const makeStore = init => {
+    let val = init
+    const ls = new Set()
+    return { getSnapshot: () => val, set(v) { val = v; for (const f of ls) f() }, subscribe(f) { ls.add(f); return () => ls.delete(f) } }
+  }
+  const nativeCatalog = { load: async () => ({}), store: makeStore({ value: null, status: 'idle', error: null }) }
+  const dir = {
+    sessionId: 's-1__home',
+    catalog: nativeCatalog,
+    projected: makeStore({ next: undefined }),
+    store: makeStore({ current: null, status: 'idle', pending: null }),
+    unsubscribeCatalog() {},
+    syncInputs() {},
+  }
+  const resolver = {
+    catalog: nativeCatalog,
+    live: { directories: { values: [dir] } },
+    ctx: { sessions: { scope: () => ({ effect: () => () => {} }) } },
+    directoryFor: () => dir,
+  }
+  const disposeCatalogs = bindHostModelCatalogs(
+    { on: () => () => {}, remote: { $on: () => () => {} } },
+    resolver,
+    {
+      async call(channel, method, payload) {
+        rpcCalls.push({ channel, method, payload })
+        return { ok: true, value: { default: { provider: 'antigravity', model: 'gemini-4-neon' }, routableProviders: ['antigravity'], groups: [], failures: [] } }
+      },
+    },
+  )
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(rpcCalls.some(c => c.method === 'models/catalog' && c.payload.__hostId === 'home'), true)
+  assert.equal(rpcCalls.some(c => c.method === 'session/modelCatalog'), false)
+  disposeCatalogs()
+})
+
 
 

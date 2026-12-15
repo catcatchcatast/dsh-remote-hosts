@@ -106,7 +106,7 @@ export function scopeWorkspaceValue(value, hostId, codec) {
   if (!record(value)) return value
   const result = { ...value }
   if (record(result.workspace)) result.workspace = scopeView(result.workspace, hostId, codec)
-  for (const key of ['workspaceIds', 'archivedSessionIds', 'pins']) if (result[key] !== undefined) result[key] = ids(result[key]).map(id => codec.encodeCompositeId(hostId, id))
+  for (const key of ['workspaceIds', 'archivedSessionIds', 'newlyArchivedSessionIds', 'pins']) if (result[key] !== undefined) result[key] = ids(result[key]).map(id => codec.encodeCompositeId(hostId, id))
   return result
 }
 export function scopeWorkspaceFrame(frame, hostId, codec) {
