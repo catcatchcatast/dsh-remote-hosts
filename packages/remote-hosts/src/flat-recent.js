@@ -79,7 +79,21 @@ function mount(area, sessions, workspaces, t, translate) {
   }
 
   let observedList
-  const changes = new MutationObserver(indexRows)
+  let rafId
+  let disposed = false
+  const scheduleIndex = () => {
+    if (disposed) return
+    if (typeof requestAnimationFrame !== 'function') {
+      indexRows()
+      return
+    }
+    if (rafId !== undefined) return
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined
+      if (!disposed) indexRows()
+    })
+  }
+  const changes = new MutationObserver(scheduleIndex)
   function indexRows() {
     const list = area.querySelector('[role="tree"][class$="_flatList"]')
     if (list !== observedList) {
@@ -112,6 +126,11 @@ function mount(area, sessions, workspaces, t, translate) {
   const offSessions = sessions.subscribe(refresh)
   const offGroups = workspaces.subscribe(refresh)
   return () => {
+    disposed = true
+    if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+      rafId = undefined
+    }
     offSessions()
     offGroups()
     clearTimeout(timer)

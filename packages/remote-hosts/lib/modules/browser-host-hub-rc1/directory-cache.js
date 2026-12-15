@@ -5,25 +5,38 @@ import { dirname } from 'node:path'
 
 const CACHE_VERSION = 3
 const MAX_PERSISTED_ITEMS_PER_HOST = 10_000
-const DEFAULT_PERSIST_DELAY_MS = 2_000
+const DEFAULT_PERSIST_DELAY_MS = 10_000
 const DEFAULT_TTL_MS = 30_000
 
-function computeFingerprint(items) {
-  if (!Array.isArray(items) || items.length === 0) return '0:'
+function computeStats(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { fingerprint: '0:', runningCount: 0, maxUpdated: 0 }
+  }
   let first = ''
   let last = ''
-  let running = 0
+  let runningCount = 0
   let maxUpdated = 0
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
     const id = item?.sessionId ?? item?.id ?? ''
     if (i === 0) first = id
     if (i === items.length - 1) last = id
-    if (item?.running === true) running++
+    if (item?.running === true) runningCount++
     const updated = Number(item?.updatedAt ?? item?.lastActivityAt ?? 0)
     if (updated > maxUpdated) maxUpdated = updated
   }
-  return `${items.length}:${running}:${maxUpdated}:${first}:${last}`
+  return {
+    fingerprint: `${items.length}:${runningCount}:${maxUpdated}:${first}:${last}`,
+    runningCount,
+    maxUpdated,
+  }
+}
+
+function formatFingerprint(items, runningCount, maxUpdated) {
+  if (!Array.isArray(items) || items.length === 0) return '0:'
+  const first = items[0]?.sessionId ?? items[0]?.id ?? ''
+  const last = items[items.length - 1]?.sessionId ?? items[items.length - 1]?.id ?? ''
+  return `${items.length}:${runningCount}:${maxUpdated}:${first}:${last}`
 }
 
 function indexItemId(byId, byRawId, byRawSuffix, id, idx) {
@@ -100,12 +113,15 @@ export function createDirectoryCache({
         if (!Array.isArray(saved?.items)) continue
         const items = saved.items
         const { byId, byRawId, byRawSuffix } = buildIndex(items)
+        const stats = computeStats(items)
         hosts.set(hostId, {
           items,
           byId,
           byRawId,
           byRawSuffix,
-          fingerprint: typeof saved.fingerprint === 'string' ? saved.fingerprint : computeFingerprint(items),
+          fingerprint: typeof saved.fingerprint === 'string' ? saved.fingerprint : stats.fingerprint,
+          runningCount: stats.runningCount,
+          maxUpdated: stats.maxUpdated,
           authoritative: false,
           hydratedFromDisk: true,
           dirty: true,
@@ -209,16 +225,18 @@ export function createDirectoryCache({
     },
     recordAuthoritative(hostId, value) {
       const items = Array.isArray(value?.items) ? [...value.items] : []
-      const fingerprint = computeFingerprint(items)
+      const stats = computeStats(items)
       const prev = hosts.get(hostId)
-      const changed = !prev || prev.fingerprint !== fingerprint
+      const changed = !prev || prev.fingerprint !== stats.fingerprint
       const { byId, byRawId, byRawSuffix } = buildIndex(items)
       hosts.set(hostId, {
         items,
         byId,
         byRawId,
         byRawSuffix,
-        fingerprint,
+        fingerprint: stats.fingerprint,
+        runningCount: stats.runningCount,
+        maxUpdated: stats.maxUpdated,
         authoritative: true,
         hydratedFromDisk: false,
         dirty: false,
@@ -226,7 +244,7 @@ export function createDirectoryCache({
         syncedAt: Date.now(),
       })
       if (changed) schedulePersist()
-      return { changed, fingerprint }
+      return { changed, fingerprint: stats.fingerprint }
     },
     markDirty(hostId) {
       const entry = hosts.get(hostId)
@@ -241,14 +259,20 @@ export function createDirectoryCache({
         const id = mappedItem.sessionId ?? mappedItem.id
         if (typeof id === 'string') {
           const existingIdx = findItemIndex(entry, id)
+          const nextRunning = mappedItem.running === true
+          const nextUpdated = Number(mappedItem.updatedAt ?? mappedItem.lastActivityAt ?? 0)
           if (existingIdx >= 0) {
+            const prevRunning = entry.items[existingIdx]?.running === true
+            if (prevRunning !== nextRunning) entry.runningCount += nextRunning ? 1 : -1
             entry.items[existingIdx] = mappedItem
           } else {
             const idx = entry.items.length
+            if (nextRunning) entry.runningCount += 1
             entry.items.push(mappedItem)
             indexItemId(entry.byId, entry.byRawId, entry.byRawSuffix, id, idx)
           }
-          entry.fingerprint = computeFingerprint(entry.items)
+          if (nextUpdated > entry.maxUpdated) entry.maxUpdated = nextUpdated
+          entry.fingerprint = formatFingerprint(entry.items, entry.runningCount, entry.maxUpdated)
           schedulePersist()
         }
         return
@@ -261,7 +285,10 @@ export function createDirectoryCache({
           entry.byId = rebuilt.byId
           entry.byRawId = rebuilt.byRawId
           entry.byRawSuffix = rebuilt.byRawSuffix
-          entry.fingerprint = computeFingerprint(entry.items)
+          const stats = computeStats(entry.items)
+          entry.runningCount = stats.runningCount
+          entry.maxUpdated = stats.maxUpdated
+          entry.fingerprint = stats.fingerprint
           schedulePersist()
         }
         return
@@ -273,9 +300,12 @@ export function createDirectoryCache({
         if (typeof running === 'boolean') {
           const idx = findItemIndex(entry, args[0])
           if (idx >= 0 && entry.items[idx].running !== running) {
+            const prevRunning = entry.items[idx].running === true
             entry.items[idx] = { ...entry.items[idx], running }
-            entry.fingerprint = computeFingerprint(entry.items)
-            schedulePersist()
+            if (prevRunning !== running) {
+              entry.runningCount = Math.max(0, entry.runningCount + (running ? 1 : -1))
+            }
+            entry.fingerprint = formatFingerprint(entry.items, entry.runningCount, entry.maxUpdated)
           }
         }
         return
@@ -286,6 +316,10 @@ export function createDirectoryCache({
           const ts = typeof args[1] === 'number' ? args[1] : Date.now()
           if (entry.items[idx].updatedAt !== ts) {
             entry.items[idx] = { ...entry.items[idx], updatedAt: ts }
+            if (ts > entry.maxUpdated) {
+              entry.maxUpdated = ts
+              entry.fingerprint = formatFingerprint(entry.items, entry.runningCount, entry.maxUpdated)
+            }
           }
         }
         return

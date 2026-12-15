@@ -374,12 +374,15 @@ export function registerStreamMux(ctx, hub, options = {}) {
   })
   const disposeRoute = ctx.webServer.registerUpgrade({
     path: options.streamPath ?? BROWSER_STREAM_PATH,
-    async handler(request, socket, head) {
-      let rejection
-      try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
-      if (rejection !== undefined) {
-        rejectUpgrade(socket, rejection === 401 || rejection === 403 ? rejection : 503, rejection === 401 ? 'unauthorized' : rejection === 403 ? 'forbidden' : 'service unavailable')
-        return
+    async handler(request, socket, head, peer) {
+      const alreadyAdmitted = Boolean(peer && typeof peer === 'object' && peer.principal && !peer.signal?.aborted)
+      if (!alreadyAdmitted) {
+        let rejection
+        try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
+        if (rejection !== undefined) {
+          rejectUpgrade(socket, rejection === 401 || rejection === 403 ? rejection : 503, rejection === 401 ? 'unauthorized' : rejection === 403 ? 'forbidden' : 'service unavailable')
+          return
+        }
       }
       if (!sameOrigin(request)) {
         rejectUpgrade(socket, 403, 'forbidden')

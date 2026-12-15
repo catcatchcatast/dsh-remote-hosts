@@ -11,8 +11,10 @@ import {
   createRuntimeInterface,
   officeUpstreamEndpoint,
 } from '../packages/runtime-interface/src/index.js'
-import { createBrowserBootstrapScript } from '../packages/browser-host-hub-rc1/src/index.js'
+import { createBrowserBootstrapScript, handleBffRequest } from '../packages/browser-host-hub-rc1/src/index.js'
 import { createStandardGateway } from '../packages/browser-host-hub-rc1/src/standard-gateway.js'
+import { createGatewayAuthStore } from '../packages/browser-host-hub-rc1/src/gateway-security.js'
+import { createDirectoryCache } from '../packages/browser-host-hub-rc1/src/directory-cache.js'
 import { attachDeviceHubBridge, peerDeviceUuid } from '../packages/browser-host-hub-rc1/src/device-hub-bridge.js'
 
 test('0.3.0-rc.2 version recognition and officeKit routing', () => {
@@ -187,3 +189,82 @@ test('createStandardGateway uses official 0.3.0 WebServer transport on concrete 
   assert.equal(gwWildcard.transport, 'node-http')
   await gwWildcard.close()
 })
+
+test('P0 perf: handleBffRequest reuses admitted 0.3.0 peer (skips double-auth) and delegates gzip to 0.3.0 WebServer', async () => {
+  let authCalls = 0
+  const makeReqRes = () => {
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'rpc-1', method: 'session/list', payload: { args: { _request: {} } } })
+    const req = {
+      method: 'POST',
+      url: '/api/browser-host-hub-rc1/session/list',
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'gzip' },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(body, 'utf8') },
+      on() {}, off() {},
+    }
+    const written = { status: 0, headers: {}, body: null }
+    const res = {
+      headersSent: false, writableEnded: false,
+      writeHead(status, headers) { this.headersSent = true; written.status = status; written.headers = headers },
+      end(chunk) { this.writableEnded = true; written.body = chunk },
+      on() {}, off() {},
+    }
+    return { req, res, written }
+  }
+  const bigItems = Array.from({ length: 120 }, (_, i) => ({ sessionId: `s-${i}`, title: 'hello world padding '.repeat(5) }))
+  const hub = { call: async () => ({ ok: true, value: { items: bigItems } }) }
+  const ctx030 = {
+    webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
+    authorizeRequest() { authCalls++; return undefined },
+  }
+
+  // 1. Live 0.3.0 peer -> skips redundant authorizeRequest AND skips manual gzip (delegated to 0.3.0 WebServer)
+  const r1 = makeReqRes()
+  await handleBffRequest(ctx030, hub, 'session/list', r1.req, r1.res, {}, { principal: { kind: 'owner' }, signal: new AbortController().signal })
+  assert.equal(authCalls, 0)
+  assert.equal(r1.written.status, 200)
+  assert.equal(r1.written.headers['Content-Encoding'], undefined)
+
+  // 2. Aborted peer -> must NOT bypass authorizeRequest
+  const aborted = new AbortController()
+  aborted.abort()
+  const r2 = makeReqRes()
+  await handleBffRequest(ctx030, hub, 'session/list', r2.req, r2.res, {}, { principal: { kind: 'owner' }, signal: aborted.signal })
+  assert.equal(authCalls, 1)
+
+  // 3. Legacy server without getOrigin -> still calls authorizeRequest and applies fast gzip
+  const ctx022 = { webServer: {}, authorizeRequest() { authCalls++; return undefined } }
+  const r3 = makeReqRes()
+  await handleBffRequest(ctx022, hub, 'session/list', r3.req, r3.res, {})
+  assert.equal(authCalls, 2)
+  assert.equal(r3.written.headers['Content-Encoding'], 'gzip')
+})
+
+test('P0/P1 perf: gateway auth TTL cache reflects immediate revocation and directory-cache tracks runningCount O(1)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-perf-'))
+  try {
+    const authFile = join(dir, 'devices.json')
+    const store = createGatewayAuthStore({ authFile, auditLogFile: '', devicesCacheTtlMs: 60_000 })
+    const { code } = store.createPairingCode({ deviceId: 'peer-fast', label: 'Fast Peer', scope: 'peer' })
+    const paired = await store.redeemPairingCode(code, '100.64.0.5', {})
+    const cookie = paired.setCookie.split(';', 1)[0]
+    const req = { headers: { cookie }, socket: { remoteAddress: '100.64.0.5' } }
+    assert.equal(store.authenticateRequest(req)?.deviceId, 'peer-fast')
+    // Revocation must take effect immediately even within the 60s TTL window
+    await store.revokeDevice('peer-fast')
+    assert.equal(store.authenticateRequest(req), null)
+
+    const cache = createDirectoryCache({ ttlMs: 30_000 })
+    const items = Array.from({ length: 200 }, (_, i) => ({ sessionId: `s-${i}`, updatedAt: 1000 + i, running: i < 3 }))
+    const rec = cache.recordAuthoritative('local', { items })
+    assert.equal(rec.fingerprint.split(':')[1], '3')
+    cache.applySessionEvent('local', { type: 'emit', event: 'api-session/status', args: ['s-0', false] })
+    cache.applySessionEvent('local', { type: 'emit', event: 'api-session/status', args: ['s-10', true] })
+    const fresh = cache.getFresh('local')
+    assert.equal(fresh.items[0].running, false)
+    assert.equal(fresh.items[10].running, true)
+    cache.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+

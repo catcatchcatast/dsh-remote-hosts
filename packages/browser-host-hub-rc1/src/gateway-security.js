@@ -258,6 +258,7 @@ export function createGatewayAuthStore(options = {}) {
     rateLimitWindowMs = DEFAULT_RATE_LIMIT_WINDOW_MS,
     rateLimitLockMs = DEFAULT_RATE_LIMIT_LOCK_MS,
     sessionTtlMs = DEFAULT_SESSION_TTL_MS,
+    devicesCacheTtlMs = 2_000,
     onDevicesChanged = null,
   } = options
 
@@ -268,13 +269,25 @@ export function createGatewayAuthStore(options = {}) {
   }
 
   let cachedFileMtime = -1
+  let cachedCheckedAt = 0
   let cachedDevices = {}
   const sessions = new Map() // sid -> { deviceId, scope, ip, expiresAt }
   const rateState = new Map() // ip -> { count, windowStart, lockedUntil }
   const pairingCodes = new Map() // code -> { deviceId, label, scope, expiresAt }
 
-  function loadDevices() {
-    if (!authFile || !existsSync(authFile)) {
+  function loadDevices({ force = false } = {}) {
+    if (!authFile) {
+      cachedDevices = {}
+      cachedFileMtime = -1
+      cachedCheckedAt = 0
+      return cachedDevices
+    }
+    const now = Date.now()
+    if (!force && cachedCheckedAt > 0 && devicesCacheTtlMs > 0 && now - cachedCheckedAt < devicesCacheTtlMs) {
+      return cachedDevices
+    }
+    cachedCheckedAt = now
+    if (!existsSync(authFile)) {
       cachedDevices = {}
       cachedFileMtime = -1
       return cachedDevices
@@ -298,6 +311,7 @@ export function createGatewayAuthStore(options = {}) {
     await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 })
     await rename(tmp, authFile)
     cachedDevices = devices
+    cachedCheckedAt = Date.now()
     try { cachedFileMtime = statSync(authFile).mtimeMs } catch { cachedFileMtime = -1 }
   }
 
@@ -440,7 +454,7 @@ export function createGatewayAuthStore(options = {}) {
         return null
       }
       const secret = randomBytes(32).toString('base64url')
-      const devices = { ...loadDevices() }
+      const devices = { ...loadDevices({ force: true }) }
       devices[entry.deviceId] = {
         label: entry.label,
         secretHash: hashSecret(secret),
@@ -456,7 +470,7 @@ export function createGatewayAuthStore(options = {}) {
       return { device, secret, setCookie }
     },
     async revokeDevice(deviceId) {
-      const devices = { ...loadDevices() }
+      const devices = { ...loadDevices({ force: true }) }
       if (!devices[deviceId]) return false
       devices[deviceId] = { ...devices[deviceId], revokedAt: Date.now() }
       await saveDevices(devices)

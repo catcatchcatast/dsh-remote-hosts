@@ -1198,12 +1198,18 @@ function rejectionResponse(response, rejection) {
   } else writeResponse(response, 503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }, 'service unavailable')
 }
 
+function isAdmittedPeer(peer) {
+  return Boolean(peer && typeof peer === 'object' && peer.principal && !peer.signal?.aborted)
+}
+
 /** Handle one authenticated official `/api/<endpoint>` BFF request. */
-export async function handleBffRequest(ctx, hub, endpoint, request, response, options = {}) {
-  if (typeof ctx?.authorizeRequest !== 'function') throw new TypeError('interface authorization port is required')
-  let rejection
-  try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
-  if (rejection !== undefined) { rejectionResponse(response, rejection); return }
+export async function handleBffRequest(ctx, hub, endpoint, request, response, options = {}, peer) {
+  if (!isAdmittedPeer(peer)) {
+    if (typeof ctx?.authorizeRequest !== 'function') throw new TypeError('interface authorization port is required')
+    let rejection
+    try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
+    if (rejection !== undefined) { rejectionResponse(response, rejection); return }
+  }
   if (!ALLOWLIST.has(endpoint)) { writeResponse(response, 404, { 'Cache-Control': 'no-store' }); return }
   const method = String(request?.method ?? '').toUpperCase()
   if (method !== 'POST') {
@@ -1248,15 +1254,17 @@ export async function handleBffRequest(ctx, hub, endpoint, request, response, op
     if (!isRecord(result) || typeof result.ok !== 'boolean') throw new TypeError('Hub returned an invalid RPC result')
     const envelope = encodeBrowserResponse(message.rpcId, result)
     const text = JSON.stringify(envelope)
-    const rawBytes = Buffer.byteLength(text, 'utf8')
+    const rawBuf = Buffer.from(text, 'utf8')
+    const rawBytes = rawBuf.byteLength
     if (Number.isFinite(options.maxResponseBytes) && rawBytes > maxResponseBytes) throw new BrowserHostHubError('browser-host-hub-rc1/response-too-large', 'RPC response exceeds the configured limit', { maxResponseBytes })
     const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...coldDirectoryHeaders(result) }
-    if (rawBytes >= DEFAULT_GZIP_MIN_BYTES && acceptsGzip(request)) {
-      const compressed = await gzipAsync(Buffer.from(text, 'utf8'), { level: 6 })
+    const serverCompresses = options.serverCompresses ?? (typeof ctx?.webServer?.getOrigin === 'function')
+    if (!serverCompresses && rawBytes >= DEFAULT_GZIP_MIN_BYTES && acceptsGzip(request)) {
+      const compressed = await gzipAsync(rawBuf, { level: 1 })
       if (lifetime.signal.aborted || response.writableEnded) return
       writeResponse(response, 200, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Content-Length': String(compressed.byteLength) }, compressed)
     } else {
-      writeResponse(response, 200, headers, text)
+      writeResponse(response, 200, headers, rawBuf)
     }
     headersWritten = true
   } catch (error) {
@@ -1274,12 +1282,14 @@ export async function handleBffRequest(ctx, hub, endpoint, request, response, op
   }
 }
 
-function bootstrapScriptResponse(ctx, request, response, createScript) {
+function bootstrapScriptResponse(ctx, request, response, createScript, peer) {
   return (async () => {
-    if (typeof ctx?.authorizeRequest !== 'function') throw new TypeError('interface authorization port is required')
-    let rejection
-    try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
-    if (rejection !== undefined) { rejectionResponse(response, rejection); return }
+    if (!isAdmittedPeer(peer)) {
+      if (typeof ctx?.authorizeRequest !== 'function') throw new TypeError('interface authorization port is required')
+      let rejection
+      try { rejection = await ctx.authorizeRequest(request) } catch { rejection = 503 }
+      if (rejection !== undefined) { rejectionResponse(response, rejection); return }
+    }
     if (String(request?.method ?? '').toUpperCase() !== 'GET') {
       writeResponse(response, 405, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', Allow: 'GET' }, 'method not allowed')
       return
@@ -1306,21 +1316,30 @@ export function registerBff(ctx, hub, options = {}) {
   const browserApiPrefix = normalizePathPrefix(options.browserApiPrefix ?? legacyApiPrefix ?? DEFAULT_API_PREFIX, 'browserApiPrefix')
   const bffApiPrefix = normalizePathPrefix(options.bffApiPrefix ?? options.bffPrefix ?? legacyApiPrefix ?? DEFAULT_BFF_API_PREFIX, 'bffApiPrefix')
   const bootstrapPath = normalizePathPrefix(options.bootstrapPath ?? BROWSER_BOOTSTRAP_PATH, 'bootstrapPath')
-  const createScript = () => createBrowserBootstrapScript({
-    browserApiPrefix,
-    bffApiPrefix,
-    streamPath: options.streamPath,
-    hosts: options.perHost === undefined ? [] : readBootstrapHostInventory(options.perHost),
-  })
+  let cachedScriptKey = null
+  let cachedScript = ''
+  const createScript = () => {
+    const hosts = options.perHost === undefined ? [] : readBootstrapHostInventory(options.perHost)
+    const key = JSON.stringify(hosts)
+    if (key === cachedScriptKey && cachedScript) return cachedScript
+    cachedScript = createBrowserBootstrapScript({
+      browserApiPrefix,
+      bffApiPrefix,
+      streamPath: options.streamPath,
+      hosts,
+    })
+    cachedScriptKey = key
+    return cachedScript
+  }
   const disposers = []
   try {
-    disposers.push(ctx.webServer.register({ kind: 'exact', path: bootstrapPath, handler: (request, response) => bootstrapScriptResponse(ctx, request, response, createScript) }))
+    disposers.push(ctx.webServer.register({ kind: 'exact', path: bootstrapPath, handler: (request, response, peer) => bootstrapScriptResponse(ctx, request, response, createScript, peer) }))
     disposers.push(registerStreamMux(ctx, hub, options))
     for (const endpoint of HOST_RPC_ALLOWLIST) {
       disposers.push(ctx.webServer.register({
         kind: 'exact',
         path: routePath(bffApiPrefix, endpoint),
-        handler: (request, response) => handleBffRequest(ctx, hub, endpoint, request, response, options)
+        handler: (request, response, peer) => handleBffRequest(ctx, hub, endpoint, request, response, options, peer)
       }))
     }
   } catch (error) {
@@ -1421,7 +1440,12 @@ export function createBrowserBootstrapScript(options = {}) {
     'web/',
     'workspaceChanges/'
   ]);
-  const isDirectLocalApi=endpoint=>typeof endpoint==='string' && DIRECT_LOCAL_API_PREFIXES.some(prefix=>endpoint.startsWith(prefix) && endpoint.length>prefix.length);
+  const DIRECT_LOCAL_API_NAMESPACES=new Set(DIRECT_LOCAL_API_PREFIXES.map(prefix=>prefix.slice(0,-1)));
+  const isDirectLocalApi=endpoint=>{
+    if(typeof endpoint!=='string') return false;
+    const slash=endpoint.indexOf('/');
+    return slash>0 && slash<endpoint.length-1 && DIRECT_LOCAL_API_NAMESPACES.has(endpoint.slice(0,slash));
+  };
   const SELECTOR=${scriptLiteral(HOST_SELECTOR)};
   const ALLOWLIST=new Set(${scriptLiteral(HOST_RPC_ALLOWLIST)});
   const STREAM_ENDPOINTS=new Set(${scriptLiteral([...STREAM_ENDPOINTS])});
