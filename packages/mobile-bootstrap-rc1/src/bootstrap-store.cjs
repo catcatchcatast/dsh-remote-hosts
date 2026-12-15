@@ -234,36 +234,6 @@ function readBootstrap(port, home = os.homedir()) {
   const record = readRecord(port, home)
   return { version: 1, port: record.port, pid: record.pid, instanceId: record.instanceId, authenticatedRootUrl: record.authenticatedRootUrl }
 }
-async function readBootstrapV2(request, { signal, home = os.homedir() } = {}) {
-  const retryable = new Set(['UNAVAILABLE', 'STALE_INSTANCE', 'TIMEOUT'])
-  const codes = new Set(['INVALID_REQUEST', 'UNAVAILABLE', 'UNSAFE_MATERIAL', 'STALE_INSTANCE', 'AUTHENTICATION_FAILED', 'TIMEOUT', 'CANCELLED', 'OUTPUT_TOO_LARGE'])
-  const failure = code => ({ version: 2, ok: false, error: { code, retryable: retryable.has(code) } })
-  try {
-    if (signal?.aborted) return failure('CANCELLED')
-    if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).sort().join(',') !== 'forwardPort,generation,port,version' ||
-        request.version !== 2 || !Number.isSafeInteger(request.port) || request.port < 1 || request.port > 65535 ||
-        !Number.isSafeInteger(request.forwardPort) || request.forwardPort < 1024 || request.forwardPort > 65535 ||
-        typeof request.generation !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(request.generation)) return failure('INVALID_REQUEST')
-    const material = readRecord(request.port, home, false)
-    if (material.authAdapterSha256 === undefined) return failure('UNAVAILABLE')
-    if (typeof material.authAdapterSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(material.authAdapterSha256)) return failure('UNSAFE_MATERIAL')
-    const adapterPath = path.join(home, '.dsh-mobile', `read-bootstrap-auth-${material.authAdapterSha256}.cjs`)
-    const source = readPrivateAdapter(adapterPath)
-    if (createHash('sha256').update(source).digest('hex') !== material.authAdapterSha256) return failure('UNSAFE_MATERIAL')
-    const adapter = require(adapterPath)
-    const binding = adapter.validateRequest(request)
-    const headers = await adapter.exchangeCredential(material, binding, { signal })
-    if (signal?.aborted) return failure('CANCELLED')
-    const after = readRecord(binding.port, home, false)
-    if (after.pid !== material.pid || after.instanceId !== material.instanceId || after.processStamp !== material.processStamp ||
-        after.authenticatedRootUrl !== material.authenticatedRootUrl || after.authAdapterSha256 !== material.authAdapterSha256) return failure('STALE_INSTANCE')
-    return adapter.success(material, binding, headers)
-  } catch (error) {
-    const code = codes.has(error?.code) ? error.code : error?.code === 'ENOENT' ? 'UNAVAILABLE' :
-      /BOOTSTRAP_STALE_INSTANCE/.test(error?.message ?? '') ? 'STALE_INSTANCE' : 'UNSAFE_MATERIAL'
-    return failure(code)
-  }
-}
 function cleanupPublishedFiles({ dir, names, instanceId } = {}) {
   if (!dir || !Array.isArray(names) || !instanceId) return
   for (const name of names) {
@@ -319,7 +289,7 @@ function publishBootstrap(port, authenticatedRootUrl, home = os.homedir(), authA
   disposer.cleanupMeta = cleanupMeta
   return disposer
 }
-module.exports = { publishBootstrap, readBootstrap, readBootstrapV2, portNumber, cleanupPublishedFiles }
+module.exports = { publishBootstrap, readBootstrap, portNumber, cleanupPublishedFiles }
 if (require.main === module) {
   try { process.stdout.write(JSON.stringify(readBootstrap(process.argv[2]))) }
   catch { process.stderr.write('DSH_BOOTSTRAP_UNAVAILABLE\n'); process.exitCode = 1 }

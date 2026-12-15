@@ -44,7 +44,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
   const closedEntries = new WeakSet()
   const failedEntries = new WeakSet()
   const authRecovery = new WeakMap()
-  const endpointChecks = new WeakMap()
 
   function clearLeaderAbort() {
     const cleanup = leaderAbortCleanup
@@ -288,20 +287,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
     finally { signal.removeEventListener('abort', abort) }
   }
 
-  async function refreshEndpoint(entry, error, endpoint, signal) {
-    if (current !== entry || signal?.aborted || lifetime.aborted || typeof entry.endpointChanged !== 'function') return
-    if (!['connect-failed', 'transport-disconnected', 'stream-ended'].includes(classifyStreamFailure(error).reason)) return
-    let checking = endpointChecks.get(entry)
-    if (!checking) {
-      checking = Promise.resolve().then(() => entry.endpointChanged(entry.signal ?? lifetime))
-        .catch(() => false).finally(() => endpointChecks.delete(entry))
-      endpointChecks.set(entry, checking)
-    }
-    if (await forCaller(signal, () => checking) && current === entry && !signal?.aborted && !lifetime.aborted) {
-      drop(entry, 'desktop-endpoint-changed', 'CARRIER_DISCONNECTED', endpoint)
-    }
-  }
-
   const lostAuthenticationOrConnection = error => ['CARRIER_RESULT_HTTP_401', 'CARRIER_DISCONNECTED', 'CARRIER_STREAM_ENDED'].includes(error?.message)
   lifetime.addEventListener('abort', () => close('host-lifetime'), { once: true })
 
@@ -323,7 +308,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
         noteSuccess(entry)
       } catch (error) {
         if (!signal?.aborted) noteTransportFailure(entry, error)
-        await refreshEndpoint(entry, error, endpoint, signal)
         if (lostAuthenticationOrConnection(error)) drop(entry, error?.message === 'CARRIER_RESULT_HTTP_401' ? 'auth-refused' : 'entry-death', error?.message, endpoint)
         throw error
       }
@@ -337,7 +321,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
         if (response.status !== 401) noteSuccess(entry)
       } catch (error) {
         if (!init.signal?.aborted) noteTransportFailure(entry, error)
-        await refreshEndpoint(entry, error, 'other', init.signal)
         throw error
       }
       if (response.status === 401) drop(entry, 'auth-refused', 'CARRIER_RESULT_HTTP_401', 'other')
@@ -358,7 +341,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
           throw refreshAuthentication(entry, endpoint) ?? error
         }
         if (!signal?.aborted) noteTransportFailure(entry, error)
-        await refreshEndpoint(entry, error, endpoint, signal)
         if (lostAuthenticationOrConnection(error)) drop(entry, error?.message === 'CARRIER_RESULT_HTTP_401' ? 'auth-refused' : 'entry-death', error?.message, endpoint)
         throw error
       }
@@ -377,7 +359,6 @@ export function lazyCarrier(connect, lifetime, { diagnostics, hostId, probeBacko
           throw refreshAuthentication(entry, endpoint) ?? error
         }
         if (!signal?.aborted) noteTransportFailure(entry, error)
-        await refreshEndpoint(entry, error, endpoint, signal)
         throw error
       }
     },

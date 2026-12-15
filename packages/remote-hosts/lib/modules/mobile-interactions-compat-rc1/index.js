@@ -3,7 +3,7 @@ import { HostInteractionState } from './host-interaction-state.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createCarrier } from './carrier.js'
+import { createCarrier } from 'dsh-runtime-interface/http-carrier'
 
 export const name = 'mobile-interactions-compat-rc1'
 export const inject = ['webServer', 'runtimeInterface']

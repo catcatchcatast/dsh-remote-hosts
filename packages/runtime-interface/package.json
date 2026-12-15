@@ -12,9 +12,6 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
     "./http-carrier": "./src/http-carrier.js",
-    "./subscription-preferences": "./src/subscription-preferences.js",
-    "./modlens-store": "./src/modlens-store.js",
-    "./modlens-config-routes": "./src/modlens-config-routes.js",
     "./file-upload": "./src/file-upload-host.js"
   },
   "files": [

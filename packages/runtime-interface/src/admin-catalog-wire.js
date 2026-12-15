@@ -43,7 +43,8 @@ function resultSchema(endpoint, version) {
   const name = endpoint === 'permissionPresets/catalog'
     ? '@deepseek-ai/dsh-permission-presets' : '@deepseek-ai/dsh-plugin-manager'
   try {
-    if (require(`${name}/package.json`).version !== version) fail('runtime-interface/capability-unavailable')
+    const installedVersion = require(`${name}/package.json`).version
+    if (!isWebRuntimeVersion(installedVersion)) fail('runtime-interface/capability-unavailable')
     const descriptor = require(`${name}/typert`).TYPERT.invocations
       .find(item => `${item.namespace}/${item.method}` === endpoint)
     if (typeof descriptor?.result?.create !== 'function') fail('runtime-interface/capability-unavailable')

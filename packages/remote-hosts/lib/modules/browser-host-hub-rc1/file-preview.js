@@ -55,9 +55,12 @@ export function createFilePreviewHandler(connection, perHost, decodeId, getCache
             const entry = await cache.prepare(ref.hostId, ref.rawId, path, () => createWorkspaceFileReader(host), controller.signal)
             target = await cache.openCopy(entry, controller.signal)
           }
-          const result = await perHost.get('local').call('session/openWorkspacePath', {
-            args: { request: { path: target, ...(action === 'reveal' ? { action: 'reveal' } : {}) } },
-          }, controller.signal)
+          const openArgs = { args: { request: { path: target, ...(action === 'reveal' ? { action: 'reveal' } : {}) } } }
+          const localHost = perHost.get('local')
+          let result = await localHost.call('desktopFiles/open', openArgs, controller.signal)
+          if (!result.ok && ['gateway/not-found', 'gateway/method-not-found', 'runtime-interface/capability-unavailable'].includes(result.error?.code)) {
+            result = await localHost.call('session/openWorkspacePath', openArgs, controller.signal)
+          }
           if (!result.ok) throw new Error(result.error.message)
           response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
           response.end(JSON.stringify({ opened: true }))

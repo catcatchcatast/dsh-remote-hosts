@@ -12,9 +12,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, 'module-sources.json
 const modules = includeMobile
   ? [...(manifest.modules ?? []), ...(manifest.optionalMobileModules ?? [])]
   : [...(manifest.modules ?? [])]
-// Only these two cross-module imports exist. Everything else keeps its original identity.
+// Only this cross-module import exists. Everything else keeps its original identity.
 const replacements = {
-  'dsh-mobile-interactions-compat-rc1/carrier': '../mobile-interactions-compat-rc1/carrier.js',
   'dsh-rc1-host-carriers': '../rc1-host-carriers/index.js',
 }
 const modulesRoot = path.join(root, 'lib/modules')

@@ -10,9 +10,7 @@ import { installChatFileLinks } from './chat-file-links.js'
 import { installExcelFormatCompat } from './excel-format-compat.js'
 import { installStreamStallRecovery } from './stream-stall-recovery.js'
 // Public change history: docs/PUBLIC-CHANGES.md
-// 官方原生工作区仍负责列表、状态和菜单；这里只装远程设置及已授权展示适配。
-// Public change history: docs/PUBLIC-CHANGES.md
-import { installInputRecall } from './input-recall.js'
+// 官方原生工作区仍负责列表、状态和菜单；输入框上下键历史由官方 0.3.0 dsh-client-ui-conversation 原生提供。
 import * as settings from '../../remote-hosts-settings-rc1/src/client/index.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { installWorkspaceHostLabels } from './workspace-host-labels.js'
@@ -39,8 +37,7 @@ export function apply(ctx) {
     }, 'remote-hosts: official local account streams')
   })
   ctx.inject(['slots', 'locale'], scope => { installWorkspaceAdd(scope) })
-  ctx.inject(['slots', 'locale', 'sessions', 'workspaces'], scope => { installWorkspacePathMenus(scope) })
-  ctx.inject(['slots'], scope => { scope.effect(() => installInputRecall(scope), 'remote-hosts: current-session input recall') })
+  ctx.inject(['locale', 'sessions', 'workspaces'], scope => { installWorkspacePathMenus(scope) })
   const labels = createWorkspaceHostLabels(globalThis.__DSH_BROWSER_HOST_HUB__?.getHosts?.() ?? [])
   ctx.provide('remoteWorkspaceHostLabels', labels)
   ctx.inject(['workspaces', 'sessions'], scope => { scope.effect(() => labels.watchInventory(scope.get('workspaces').list, { sessions: scope.get('sessions').list }), 'remote-hosts: visible workspace Host inventory') })

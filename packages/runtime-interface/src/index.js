@@ -14,9 +14,6 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { adminCatalogRequest, adminCatalogResult } from './admin-catalog-wire.js'
 export { ADMIN_CATALOG_ENDPOINTS } from './admin-catalog-wire.js'
-export { MarketConfig, resolveMarketBootConfig, createMarketConfigPort, marketSettingsNamespaceState } from './market-config.js'
-import { installThinkingTranslationHost } from './translation-host.js'
-export { ThinkingTranslationConfig } from './translation-host.js'
 import z from '@deepseek-ai/schemastery'
 import { WORKSPACE_METHODS, WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, canonicalWorkspaceWire, browserWorkspaceWire, assertWorkspaceCapability } from './workspace-wire.js'
 export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, officeUpstreamEndpoint, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from './workspace-wire.js'
@@ -1119,7 +1116,7 @@ export class RuntimeInterface {
   #localBootstrapEndpoint
   #registerHostInteractions
   #mobileAssistant = new MobileAssistantStream()
-  constructor({ sessionController, sessionQuery, workspaceController, jobController, connection, resolveEntryUrl, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, thinkingTranslation, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
+  constructor({ sessionController, sessionQuery, workspaceController, jobController, connection, resolveEntryUrl, typertGateway, managementBinding, subagents, commands, goals, agentPresets, sessionPersistence, directoryPickerController, agents, subagentAgents = agents, agentDefaultModel, mobileHost, subscriptions, forkInboxIsolation, upstreamVersion = LEGACY_RUNTIME_VERSION, historyEpoch, hostId = 'local', localRuntime, localRuntimeDescriptor, appExit, webServer, diagnostics } = {}) {
     this.diagnostics = diagnostics ?? createDiagnosticJournal()
     this.#version = normalizeRuntimeVersion(upstreamVersion)
     this.#historyEpoch = historyEpoch
@@ -1129,7 +1126,6 @@ export class RuntimeInterface {
     this.session = canonicalSessionPort(sessionController, this.#version, this.#hostId, this.#mobileAssistant, sessionQuery)
     this.mobileHost = mobileHost ?? createMobileHostPort({ agentPresets, directoryPickerController, agents, agentDefaultModel })
     this.subscriptions = subscriptions
-    this.thinkingTranslation = thinkingTranslation
     this.forkInboxIsolation = forkInboxIsolation
     this.agentOperations = createAgentOperations({ sessionController, commands, goals, agentPresets, upstreamVersion: this.#version })
     this.job = Object.freeze(Object.fromEntries(['list', 'follow', 'kill'].map(method => [method, (...args) => {
@@ -1341,7 +1337,6 @@ export async function apply(ctx, options = {}) {
       // escapes, and unmount removes the readiness gate and registry wrapper.
       return () => { disposed = true; return fiber.dispose() }
     } }),
-    thinkingTranslation: Object.freeze({ install(policy) { return installThinkingTranslationHost(ctx, policy) } }),
     localRuntimeDescriptor: config.localRestart,
     appExit: typeof appExit === 'function' ? appExit : undefined,
     webServer: ctx.webServer,

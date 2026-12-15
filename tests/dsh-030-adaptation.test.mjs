@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import vm from 'node:vm'
 import {
   WEB_030_RC2_RUNTIME_VERSION,
   isWeb030RuntimeVersion,
@@ -11,7 +13,10 @@ import {
   createRuntimeInterface,
   officeUpstreamEndpoint,
 } from '../packages/runtime-interface/src/index.js'
-import { createBrowserBootstrapScript, handleBffRequest } from '../packages/browser-host-hub-rc1/src/index.js'
+import { adminCatalogResult } from '../packages/runtime-interface/src/admin-catalog-wire.js'
+import { bindAgentPresetTargets } from '../packages/runtime-interface/src/client/agent-presets.js'
+import { createBrowserBootstrapScript, createBrowserHostHub, handleBffRequest } from '../packages/browser-host-hub-rc1/src/index.js'
+import { createFilePreviewHandler, FILE_PREVIEW_PATH } from '../packages/browser-host-hub-rc1/src/file-preview.js'
 import { createStandardGateway } from '../packages/browser-host-hub-rc1/src/standard-gateway.js'
 import { createGatewayAuthStore } from '../packages/browser-host-hub-rc1/src/gateway-security.js'
 import { createDirectoryCache } from '../packages/browser-host-hub-rc1/src/directory-cache.js'
@@ -267,4 +272,266 @@ test('P0/P1 perf: gateway auth TTL cache reflects immediate revocation and direc
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('0.3.0 seams #1 & #2 + input-recall offload: compiled lib/client.js registers directory.browser Factory (3 holes), ctx.contextMenus copy-path, and omits input-recall', () => {
+  const patchText = readFileSync(new URL('../packages/remote-hosts/cordis.patch.yml', import.meta.url), 'utf8')
+  assert.equal(patchText.includes('ui-directory-picker-browse'), false)
+
+  const clientCode = readFileSync(new URL('../packages/remote-hosts/lib/client.js', import.meta.url), 'utf8')
+  assert.equal(clientCode.includes('dsh-remote-hosts.input-recall'), false, 'input-recall must be offloaded to official 0.3.0')
+
+  let loaded
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+    globalThis: {},
+    Object, Array, Set, Map, WeakMap, Promise, Error, TypeError, URL, RegExp, Math, Date, JSON, Number, String, Boolean, Symbol, Reflect, btoa, atob, TextDecoder, TextEncoder, Uint8Array,
+    console,
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(clientCode, sandbox)
+  assert.equal(loaded?.id, 'dsh-remote-hosts')
+
+  const copied = []
+  const stub = new Proxy({}, {
+    get(_t, prop) {
+      if (prop === 'writeClipboard') return async text => { copied.push(text); return true }
+      return () => null
+    },
+  })
+  const mod = loaded.factory(() => stub)
+
+  const factories = new Map()
+  const registeredHoles = []
+  const contextMenuContribs = new Map()
+  const disposers = []
+  const sessionsSnap = { byId: { 's-1__peer1': { id: 's-1__peer1', cwd: '/srv/project' } } }
+  const workspacesSnap = { items: [{ workspaceId: 'w-1__peer1', path: '/srv/project' }] }
+  const fakeLocale = { register() { return () => {} }, bind() { return k => k } }
+  const fakeSlots = {
+    registerFactory(opts, component) { factories.set(opts.name, { opts, component }); return () => factories.delete(opts.name) },
+    inject(name, fn) { return fn() },
+    register(opts) { registeredHoles.push(opts.name); return () => {} },
+    entries() { return [] },
+  }
+  const fakeContextMenus = {
+    register(contrib) { contextMenuContribs.set(contrib.id, contrib); return () => contextMenuContribs.delete(contrib.id) },
+    notify() {},
+  }
+  const fakeCtx = {
+    slots: fakeSlots,
+    locale: fakeLocale,
+    provide() {},
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d); return () => {} },
+    get(name) {
+      if (name === 'sessions') return { list: { getSnapshot: () => sessionsSnap, subscribe: () => () => {} } }
+      if (name === 'workspaces') return { list: { getSnapshot: () => workspacesSnap, subscribe: () => () => {} } }
+      if (name === 'contextMenus') return fakeContextMenus
+      if (name === 'uiWorkspace') return { listDirectory: async () => ({ entries: [] }), createDirectory: async () => '/new' }
+      return stub
+    },
+    inject(deps, fn) {
+      if (!Array.isArray(deps)) return
+      const key = deps.join(',')
+      if (key === 'slots,locale' || key === 'locale,sessions,workspaces' || key === 'contextMenus') fn(fakeCtx)
+    },
+  }
+  mod.apply(fakeCtx)
+
+  // Seam #1: directory.browser Factory + all 3 directoryFlow holes
+  assert.equal(factories.has('directory.browser'), true)
+  assert.deepEqual(registeredHoles, [
+    'conversation.hero.workspace.directoryFlow',
+    'sidebar.workspaces.directoryFlow',
+    'workspace.picker.directoryFlow',
+  ])
+
+  // Seam #2: ctx.contextMenus copy-path on workspace & session (no duplicate open-folder)
+  assert.equal(contextMenuContribs.has('remote-hosts.workspace-path'), true)
+  assert.equal(contextMenuContribs.has('remote-hosts.session-path'), true)
+  const wsItems = contextMenuContribs.get('remote-hosts.workspace-path').resolve({ workspaceId: 'w-1__peer1', path: '/srv/project' })
+  assert.equal(wsItems.length, 1)
+  assert.equal(wsItems[0].id, 'copy-path')
+  const sessItems = contextMenuContribs.get('remote-hosts.session-path').resolve({ sessionId: 's-1__peer1' })
+  assert.equal(sessItems.length, 1)
+  assert.equal(sessItems[0].id, 'copy-path')
+
+  for (const d of disposers) d()
+  assert.equal(factories.has('directory.browser'), false)
+})
+
+test('0.3.0 seam #3: file-preview calls desktopFiles/open first and falls back to session/openWorkspacePath on 0.2.2', async () => {
+  const calls = []
+  let failDesktopFiles = false
+  const localHost = {
+    raw: async () => new Response('{}'),
+    async call(endpoint, payload) {
+      calls.push({ endpoint, payload })
+      if (endpoint === 'desktopFiles/open' && failDesktopFiles) {
+        return { ok: false, error: { code: 'gateway/not-found', message: 'not found' } }
+      }
+      return { ok: true, value: { opened: true } }
+    },
+  }
+  const cache = {
+    async prepare() { return { id: 'e1', path: 'report.pdf', file: '/tmp/report.pdf' } },
+    async openCopy() { return '/tmp/open-copy/report.pdf' },
+  }
+  const perHost = new Map([['local', localHost], ['peer1', { raw: async () => new Response('{}') }]])
+  const handler = createFilePreviewHandler({ ownerRequestRejection: () => undefined }, perHost, id => id === 's1__peer1' ? { hostId: 'peer1', rawId: 's1' } : { hostId: 'local', rawId: id }, () => cache)
+
+  const invoke = async body => {
+    const req = Readable.from([Buffer.from(JSON.stringify(body))])
+    req.method = 'POST'
+    req.url = FILE_PREVIEW_PATH
+    req.headers = {}
+    let status, out = ''
+    const res = {
+      headersSent: false,
+      once() {},
+      removeListener() {},
+      writeHead(code) { status = code; this.headersSent = true },
+      end(chunk = '') { out += chunk },
+    }
+    await handler(req, res)
+    return { status, body: JSON.parse(out) }
+  }
+
+  const r1 = await invoke({ sessionId: 's1__peer1', path: 'report.pdf', action: 'reveal' })
+  assert.equal(r1.status, 200)
+  assert.equal(r1.body.opened, true)
+  assert.equal(calls[0].endpoint, 'desktopFiles/open')
+  assert.equal(calls[0].payload.args.request.action, 'reveal')
+
+  calls.length = 0
+  failDesktopFiles = true
+  const r2 = await invoke({ sessionId: 's1__peer1', path: 'report.pdf', action: 'open' })
+  assert.equal(r2.status, 200)
+  assert.deepEqual(calls.map(c => c.endpoint), ['desktopFiles/open', 'session/openWorkspacePath'])
+})
+
+test('0.3.0 seam #4: Hub routes sessionStatus/mark to owning peer and aggregates sessionStatus/follow across 0.3.0 + 0.2.2 hosts', async () => {
+  const peerCalls = []
+  let pushPeerStatus
+  const localCarrier = {
+    upstreamVersion: '0.3.0-rc.2',
+    async call(ep, payload) {
+      if (ep === 'sessionStatus/mark') return { ok: true, value: undefined }
+      return { ok: true, value: {} }
+    },
+    async *open(ep) {
+      if (ep === 'sessionStatus/follow') {
+        yield { type: 'baseline', items: [{ sessionId: 'local-1', completedTurn: 2, failed: false, readTurn: 1, manualUnread: false }] }
+        await new Promise(() => {})
+      }
+    },
+  }
+  const peer030Carrier = {
+    upstreamVersion: '0.3.0-rc.2',
+    async call(ep, payload) {
+      peerCalls.push({ ep, payload })
+      if (ep === 'sessionStatus/mark') return { ok: true, value: undefined }
+      return { ok: true, value: {} }
+    },
+    async *open(ep) {
+      if (ep === 'sessionStatus/follow') {
+        yield { type: 'baseline', items: [{ sessionId: 'rem-1', completedTurn: 3, failed: false, readTurn: 3, manualUnread: true }] }
+        yield await new Promise(resolve => { pushPeerStatus = resolve })
+        await new Promise(() => {})
+      }
+    },
+  }
+  const peer022Carrier = {
+    upstreamVersion: '0.2.2-rc.5',
+    async call() { return { ok: false, error: { code: 'gateway/not-found', message: 'not found' } } },
+    async *open() {
+      const err = Object.assign(new Error('not found'), { code: 'gateway/not-found' })
+      throw err
+    },
+  }
+  const hub = createBrowserHostHub({
+    browserVersion: '0.3.0-rc.2',
+    perHost: new Map([
+      ['local', { carrier: localCarrier, label: 'Local' }],
+      ['home', { carrier: peer030Carrier, label: 'Home' }],
+      ['legacy', { carrier: peer022Carrier, label: 'Legacy' }],
+    ]),
+  })
+
+  // 1. sessionStatus/mark decodes composite sessionId and routes to peer 'home' with rawId 'rem-1'
+  const markRes = await hub.call('sessionStatus/mark', { args: { sessionId: 'rem-1__home', action: { type: 'unread' } } })
+  assert.equal(markRes.ok, true)
+  assert.equal(peerCalls.length, 1)
+  assert.equal(peerCalls[0].ep, 'sessionStatus/mark')
+  assert.equal(peerCalls[0].payload.args.sessionId, 'rem-1')
+
+  // 2. sessionStatus/follow merges baselines from local + home and ignores unsupported 0.2.2 legacy peer
+  const ac = new AbortController()
+  const stream = hub.openStream('sessionStatus/follow', { args: {} }, ac.signal)
+  const first = await stream.next()
+  assert.equal(first.done, false)
+  assert.equal(first.value.type, 'baseline')
+  assert.deepEqual(first.value.items.map(i => i.sessionId).sort(), ['local-1', 'rem-1__home'])
+
+  pushPeerStatus({ type: 'changed', state: { sessionId: 'rem-1', completedTurn: 4, failed: false, readTurn: 3, manualUnread: false } })
+  const second = await stream.next()
+  assert.equal(second.value.type, 'changed')
+  assert.equal(second.value.state.sessionId, 'rem-1__home')
+  assert.equal(second.value.state.completedTurn, 4)
+  ac.abort()
+})
+
+test('0.3.0 seam #5: agent-presets shadows conversation.input.left and admin-catalog-wire permits cross-version 0.3.0 <-> 0.2.2', () => {
+  const slotsMap = new Map()
+  const subs = new Map()
+  const slots = {
+    entries(name) { return slotsMap.get(name) ?? [] },
+    entriesOfSlot(name) { return slotsMap.get(name) ?? [] },
+    register(options, component) {
+      const entry = { options, locale: options.locale, inject: options.inject, component }
+      const list = slotsMap.get(options.name) ?? []
+      list.unshift(entry)
+      slotsMap.set(options.name, list)
+      for (const fn of subs.get(options.name) ?? []) fn()
+      return () => {
+        const arr = slotsMap.get(options.name) ?? []
+        const i = arr.indexOf(entry)
+        if (i >= 0) arr.splice(i, 1)
+      }
+    },
+    subscribe(name, fn) {
+      if (!subs.has(name)) subs.set(name, new Set())
+      subs.get(name).add(fn)
+      return () => subs.get(name)?.delete(fn)
+    },
+  }
+  const store = { getSnapshot: () => ({ current: 'standard', options: [], busy: false }), subscribe: () => () => {}, set() {} }
+  const composerNoticeDismissed = { getSnapshot: () => false, subscribe: () => () => {} }
+  slots.register({ name: 'conversation.hero.agentPreset', priority: 0, locale: 'settings.agentPreset', inject: () => ({ hooks: { agentPresetSeat: store }, load: async () => {}, select: async () => {} }) }, () => null)
+  slots.register({ name: 'conversation.input.left', id: 'agent-preset', priority: 0, locale: 'settings.agentPreset', inject: () => ({ hooks: { agentPresetSeat: store, composerNoticeDismissed }, load: async () => {}, select: async () => {}, dismissComposerNotice() {} }) }, () => null)
+
+  const rpc = { call: async () => ({ ok: true, value: { presets: [] } }) }
+  const dispose = bindAgentPresetTargets({
+    slots,
+    sessions: { binding: () => undefined, list: { getSnapshot: () => ({ byId: {} }) } },
+    rpc,
+    bridge: { getSelectedHost: () => 'local', onSelectedHost: () => () => {} },
+  })
+  assert.equal(slots.entries('conversation.hero.agentPreset').length, 2)
+  assert.equal(slots.entries('conversation.input.left').length, 2)
+  const shadowedComposerFace = slots.entries('conversation.input.left')[0].inject(undefined)
+  assert.equal(shadowedComposerFace.hooks.composerNoticeDismissed, composerNoticeDismissed)
+  assert.equal(typeof shadowedComposerFace.dismissComposerNotice, 'function')
+  dispose()
+  assert.equal(slots.entries('conversation.hero.agentPreset').length, 1)
+  assert.equal(slots.entries('conversation.input.left').length, 1)
+
+  // admin-catalog-wire allows validating a 0.2.2-rc.5 peer response when local package is 0.3.0-rc.2
+  const catalogRes = adminCatalogResult('permissionPresets/catalog', {
+    ok: true,
+    value: { options: [{ value: 'default', name: 'Default' }], defaultOptions: [{ value: 'default', name: 'Default' }], defaultPreset: 'default' },
+  }, '0.2.2-rc.5')
+  assert.equal(catalogRes.ok, true)
+  assert.equal(catalogRes.value.defaultPreset, 'default')
+})
+
 

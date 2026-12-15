@@ -112,6 +112,8 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'session/selectModel',
   'session/updateQueue',
   'session/attachment',
+  'sessionStatus/mark',
+  'sessionStatus/follow',
   'userQuestions/answer',
   'userQuestions/attachWait',
   'agentPresets/list',
@@ -184,7 +186,7 @@ function isDefaultSessionListPayload(payload) {
   }
   return false
 }
-const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', '$events', 'host/inventory'])
+const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'sessionStatus/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', '$events', 'host/inventory'])
 const EVENT_RESULT_ENDPOINT = '$events/result'
 const DIAGNOSTIC_ENDPOINTS = new Set([
   '$events/result',
@@ -240,6 +242,7 @@ const DIRECT_AGENT_ENDPOINTS = new Set([
   'goals/pause',
   'goals/resume',
 ])
+const DIRECT_SESSION_ID_ENDPOINTS = new Set(['sessionStatus/mark'])
 const DIRECT_SUBAGENT_ENDPOINTS = new Set([
   'subagents/interruptByParent',
   'subagents/list',
@@ -615,6 +618,7 @@ function identityReferences(endpoint, payload) {
   const args = isRecord(payload?.args) ? payload.args : undefined
   const request = requestOf(payload)
   if (DIRECT_AGENT_ENDPOINTS.has(endpoint)) addReference(references, args?.agentId, 'args.agentId')
+  if (DIRECT_SESSION_ID_ENDPOINTS.has(endpoint)) addReference(references, args?.sessionId, 'args.sessionId')
   if (DIRECT_SUBAGENT_ENDPOINTS.has(endpoint)) {
     addReference(references, args?.parentSessionId, 'args.parentSessionId')
     addReference(references, args?.childSessionId, 'args.childSessionId')
@@ -682,6 +686,7 @@ function mapPayloadForHost(endpoint, payload, hostId, codec) {
   delete result.__coldRestore
   if (!isRecord(result.args)) return result
   if (DIRECT_AGENT_ENDPOINTS.has(endpoint)) result = cloneArgsPayload(result, args => ({ ...args, ...typeof args.agentId === 'string' ? { agentId: rawIdentity(codec, hostId, args.agentId) } : {} }))
+  if (DIRECT_SESSION_ID_ENDPOINTS.has(endpoint)) result = cloneArgsPayload(result, args => ({ ...args, ...typeof args.sessionId === 'string' ? { sessionId: rawIdentity(codec, hostId, args.sessionId) } : {} }))
   if (DIRECT_SUBAGENT_ENDPOINTS.has(endpoint)) result = cloneArgsPayload(result, args => ({
     ...args,
     ...typeof args.parentSessionId === 'string' ? { parentSessionId: rawIdentity(codec, hostId, args.parentSessionId) } : {},
@@ -1059,6 +1064,22 @@ function errorResponse(status, error) {
   })
 }
 
+function mapSessionStatusRecord(record, hostId, codec) {
+  if (!isRecord(record) || typeof record.sessionId !== 'string') return record
+  return { ...record, sessionId: codec.encodeCompositeId(hostId, record.sessionId) }
+}
+
+function mapSessionStatusFrame(frame, hostId, codec) {
+  if (!isRecord(frame)) return frame
+  if (frame.type === 'baseline' && Array.isArray(frame.items)) {
+    return { ...frame, items: frame.items.map(item => mapSessionStatusRecord(item, hostId, codec)) }
+  }
+  if (frame.type === 'changed' && isRecord(frame.state)) {
+    return { ...frame, state: mapSessionStatusRecord(frame.state, hostId, codec) }
+  }
+  return frame
+}
+
 function normalizePathPrefix(value, label) {
   assertString(value, label)
   if (!value.startsWith('/') || value.includes('?') || value.includes('#') || value.includes('..')) throw new TypeError(`${label} must be an absolute path without query or traversal`)
@@ -1429,7 +1450,6 @@ export function createBrowserBootstrapScript(options = {}) {
     'sessionFeedback/',
     'sessionReferenceResolver/',
     'sessionSkillCatalog/',
-    'sessionStatus/',
     'sessionToolResults/',
     'settingsController/',
     'speechController/',
@@ -3452,6 +3472,118 @@ export class BrowserHostHub {
     }
   }
 
+  async *#aggregateSessionStatusStream(payload, signal) {
+    const outerSignal = AbortSignal.any([abortSignalOf(signal), this.#hostMembership.signal])
+    const entries = this.#entries()
+    if (entries.length === 0) {
+      yield this.#encodeBrowser({ type: 'baseline', items: [] })
+      return
+    }
+    const lifetime = new AbortController()
+    const stop = () => lifetime.abort(outerSignal.reason)
+    outerSignal.addEventListener('abort', stop, { once: true })
+    const queue = new AsyncQueue()
+    const itemsByHost = new Map()
+    const settledHosts = new Set()
+    const pump = async hostId => {
+      let retry = this.#retryDelayMs
+      while (!lifetime.signal.aborted) {
+        const entry = this.#perHost.get(hostId)
+        if (!entry) break
+        let sawBaseline = false
+        try {
+          const source = await entry.carrier.open('sessionStatus/follow', mapPayloadForHost('sessionStatus/follow', payload, hostId, this.#codec), lifetime.signal, { diagnosticOwner: 'consumer' })
+          for await (const raw of source) {
+            const frame = mapSessionStatusFrame(raw, hostId, this.#codec)
+            if (frame?.type === 'baseline') { sawBaseline = true; retry = this.#retryDelayMs }
+            queue.push({ hostId, frame })
+          }
+          retry = this.#retryDelayMs
+        } catch (error) {
+          if (lifetime.signal.aborted) break
+          const code = error?.code ?? error?.streamFailure?.code
+          const failure = classifyStreamFailure(error, { stage: sawBaseline ? 'live' : 'bootstrap', signal: lifetime.signal })
+          if (!failure.recoverable || ['gateway/not-found', 'gateway/method-not-found', 'runtime-interface/capability-unavailable'].includes(code)) {
+            if (!settledHosts.has(hostId)) queue.push({ hostId, unsupported: true })
+            break
+          }
+        }
+        if (lifetime.signal.aborted || !this.#perHost.has(hostId)) break
+        if (typeof entry?.carrier?.waitReady === 'function') {
+          try { await entry.carrier.waitReady(lifetime.signal) }
+          catch {
+            if (lifetime.signal.aborted || !this.#perHost.has(hostId)) break
+            await wait(Math.max(100, retry), lifetime.signal)
+            retry = Math.min(this.#maxRetryDelayMs, Math.max(100, retry * 2))
+          }
+        } else {
+          await wait(retry, lifetime.signal)
+          retry = retry === 0 ? 0 : Math.min(this.#maxRetryDelayMs, Math.max(this.#retryDelayMs, retry * 2))
+        }
+      }
+    }
+    const running = entries.map(entry => pump(entry.hostId))
+    let initial = false
+    const deadline = Date.now() + this.#initialBaselineTimeoutMs
+    const mergedBaseline = () => {
+      const items = []
+      for (const list of itemsByHost.values()) items.push(...list)
+      return this.#encodeBrowser({ type: 'baseline', items })
+    }
+    try {
+      while (!outerSignal.aborted) {
+        let item
+        if (!initial && settledHosts.size < entries.length && settledHosts.size > 0 && this.#initialBaselineTimeoutMs === 0) {
+          initial = true
+          yield mergedBaseline()
+          continue
+        }
+        if (!initial && settledHosts.size < entries.length && settledHosts.size > 0 && this.#initialBaselineTimeoutMs > 0) {
+          const remaining = Math.max(0, deadline - Date.now())
+          item = await queue.next(outerSignal, remaining)
+          if (item?.timeout) {
+            initial = true
+            yield mergedBaseline()
+            continue
+          }
+        } else item = await queue.next(outerSignal)
+        if (outerSignal.aborted || item?.done) break
+        const packet = item.value
+        if (packet?.unsupported) {
+          settledHosts.add(packet.hostId)
+          itemsByHost.set(packet.hostId, [])
+          if (!initial && settledHosts.size === entries.length) { initial = true; yield mergedBaseline() }
+          continue
+        }
+        const frame = packet?.frame
+        if (frame?.type === 'baseline' && Array.isArray(frame.items)) {
+          itemsByHost.set(packet.hostId, frame.items)
+          settledHosts.add(packet.hostId)
+          if (!initial && settledHosts.size === entries.length) {
+            initial = true
+            yield mergedBaseline()
+          } else if (initial) {
+            for (const state of frame.items) yield this.#encodeBrowser({ type: 'changed', state })
+          }
+          continue
+        }
+        if (frame?.type === 'changed' && isRecord(frame.state)) {
+          const list = itemsByHost.get(packet.hostId) ?? []
+          const idx = list.findIndex(row => row?.sessionId === frame.state.sessionId)
+          if (idx >= 0) list[idx] = frame.state
+          else list.push(frame.state)
+          itemsByHost.set(packet.hostId, list)
+          if (initial) yield this.#encodeBrowser(frame)
+        }
+      }
+    } finally {
+      outerSignal.removeEventListener('abort', stop)
+      lifetime.abort()
+      queue.close()
+      await Promise.allSettled(running)
+    }
+  }
+
   #validateOpenPayload(endpoint, payload) {
     if (endpoint === '$events' || endpoint === 'workspace/follow' || endpoint === 'session/control' || endpoint === 'session/follow') {
       if (!isRecord(payload) || !isRecord(payload.args)) throw new TypeError(`invalid ${endpoint} payload`)
@@ -3489,6 +3621,7 @@ export class BrowserHostHub {
     if (endpoint === 'host/inventory') return this.#hostInventoryStream(streamSignal)
     if (endpoint === 'workspace/follow') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapWorkspaceFrame(frame, hostId, this.#codec), () => ({ items: [], archivedSessionIds: [], pins: [], workspaceState: true }), mergeWorkspaceBaselines)
     if (endpoint === 'session/control') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapControlFrame(frame, hostId, this.#codec), () => ({ queues: {}, jobs: {}, projections: {} }), mergeControlBaselines)
+    if (endpoint === 'sessionStatus/follow') return this.#aggregateSessionStatusStream(payload, streamSignal)
     if (endpoint === 'job/list' || endpoint === 'job/follow') {
       const hostId = this.#selectHost(endpoint, payload)
       return this.#singleHostStream(endpoint, payload, streamSignal, hostId, (frame, id) => scopeJobFrame(frame, id, this.#codec))

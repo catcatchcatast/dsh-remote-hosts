@@ -307,7 +307,7 @@ export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket,
 
 export async function apply(ctx, config = {}) {
   const [{ createCarrier }, { default: WebSocket }] = await Promise.all([
-    import('dsh-mobile-interactions-compat-rc1/carrier'), import('ws'),
+    import('dsh-runtime-interface/http-carrier'), import('ws'),
   ])
   const runtimeInterface = ctx.runtimeInterface
   if (!runtimeInterface || typeof runtimeInterface.wrapHostCarrier !== 'function' || !runtimeInterface.connection || typeof runtimeInterface.connection.authenticatedUrl !== 'function') throw new TypeError('runtimeInterface with connection/wrapHostCarrier is required')
