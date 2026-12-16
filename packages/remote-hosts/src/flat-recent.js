@@ -1,6 +1,166 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 // Restored from load155-desktop-ultra-efficient-20261202/rollback.zip (originally load144-flat-recency-20261126).
-import { Fragment, createElement, useLayoutEffect, useRef } from 'react'
+// CHG-20261216-110500-desktop-ctrl-r-sidebar-recovery-7a4b9e21: add self-healing SidebarRecoveryBoundary around sidebar.workspaces.
+import { Component, Fragment, createElement, useLayoutEffect, useRef } from 'react'
+
+export const SIDEBAR_RECOVERY_MAX_AUTO_RETRIES = 2
+export const SIDEBAR_RECOVERY_WINDOW_MS = 30000
+
+function defaultScheduleRetry(fn) {
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(fn)
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+    }
+  }
+  const id = setTimeout(fn, 16)
+  return () => clearTimeout(id)
+}
+
+const ComponentBase = typeof Component === 'function' && Component.prototype
+  ? Component
+  : class FallbackComponent { constructor(props) { this.props = props } }
+
+/**
+ * Self-healing error boundary placed inside official SlotErrorBoundary for
+ * `sidebar.workspaces`. Auto-remounts transient React #185 / mount races on the
+ * next frame with a bounded circuit breaker, falling back to a manual recovery
+ * card instead of leaving the sidebar permanently blank.
+ */
+export class SidebarRecoveryBoundary extends ComponentBase {
+  constructor(props) {
+    super(props)
+    this.state = { crashed: false, attempt: 0, autoExhausted: false }
+    this.crashTimes = []
+    this.cancelRetry = null
+    this.handleManualRetry = this.handleManualRetry.bind(this)
+    this.handleReload = this.handleReload.bind(this)
+  }
+
+  static getDerivedStateFromError() {
+    return { crashed: true }
+  }
+
+  componentDidCatch(error) {
+    try {
+      console.warn('[dsh-remote-hosts] sidebar.workspaces caught render error:', error)
+    } catch {}
+    const nowFn = typeof this.props.now === 'function' ? this.props.now : () => Date.now()
+    const windowMs = Number.isFinite(this.props.windowMs) ? this.props.windowMs : SIDEBAR_RECOVERY_WINDOW_MS
+    const maxAutoRetries = Number.isInteger(this.props.maxAutoRetries)
+      ? this.props.maxAutoRetries
+      : SIDEBAR_RECOVERY_MAX_AUTO_RETRIES
+    const ts = nowFn()
+    this.crashTimes = this.crashTimes.filter(t => ts - t <= windowMs)
+    this.crashTimes.push(ts)
+    if (this.cancelRetry) {
+      this.cancelRetry()
+      this.cancelRetry = null
+    }
+    if (this.crashTimes.length <= maxAutoRetries) {
+      const schedule = typeof this.props.scheduleRetry === 'function' ? this.props.scheduleRetry : defaultScheduleRetry
+      this.cancelRetry = schedule(() => {
+        this.cancelRetry = null
+        this.setState(prev => ({ crashed: false, autoExhausted: false, attempt: prev.attempt + 1 }))
+      })
+    } else {
+      this.setState({ autoExhausted: true })
+    }
+  }
+
+  componentWillUnmount() {
+    if (this.cancelRetry) {
+      this.cancelRetry()
+      this.cancelRetry = null
+    }
+  }
+
+  handleManualRetry() {
+    if (this.cancelRetry) {
+      this.cancelRetry()
+      this.cancelRetry = null
+    }
+    this.crashTimes = []
+    this.setState(prev => ({ crashed: false, autoExhausted: false, attempt: prev.attempt + 1 }))
+  }
+
+  handleReload() {
+    if (typeof this.props.reload === 'function') {
+      this.props.reload()
+      return
+    }
+    globalThis?.window?.location?.reload?.()
+  }
+
+  render() {
+    if (!this.state.crashed) {
+      return createElement(Fragment, { key: this.state.attempt }, this.props.children)
+    }
+    if (!this.state.autoExhausted) {
+      return createElement('div', {
+        'data-dsh-sidebar-recovery': 'retrying',
+        style: { padding: '8px 12px', fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, #888)' },
+      }, '正在恢复侧栏…')
+    }
+    return createElement(
+      'div',
+      {
+        'data-dsh-sidebar-recovery': 'fallback',
+        style: {
+          margin: '8px',
+          padding: '10px 12px',
+          borderRadius: '8px',
+          border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
+          background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.08))',
+          color: 'var(--dsw-alias-label-secondary, #aaa)',
+          fontSize: '12px',
+          lineHeight: '18px',
+        },
+      },
+      createElement('div', { style: { marginBottom: '8px' } }, '侧栏渲染出现瞬时异常'),
+      createElement(
+        'div',
+        { style: { display: 'flex', gap: '8px' } },
+        createElement(
+          'button',
+          {
+            type: 'button',
+            'data-dsh-sidebar-recovery-action': 'retry',
+            onClick: this.handleManualRetry,
+            style: {
+              padding: '4px 10px',
+              borderRadius: '6px',
+              border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              fontSize: '12px',
+            },
+          },
+          '恢复侧栏',
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            'data-dsh-sidebar-recovery-action': 'reload',
+            onClick: this.handleReload,
+            style: {
+              padding: '4px 10px',
+              borderRadius: '6px',
+              border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))',
+              background: 'transparent',
+              color: 'inherit',
+              cursor: 'pointer',
+              fontSize: '12px',
+            },
+          },
+          '刷新页面',
+        ),
+      ),
+    )
+  }
+}
 
 export const dayLabels = {
   zh: ['今天', '一天前', '两天前', '三天前', '四天前', '五天前', '六天前', '一周前'],
@@ -145,7 +305,7 @@ function mount(area, sessions, workspaces, t, translate) {
 function FlatMarks({ sessions, workspaces, t, translate }) {
   const anchor = useRef(null)
   useLayoutEffect(() => {
-    const area = anchor.current.parentElement.querySelector('[data-sidebar-list-area]')
+    const area = anchor.current?.parentElement?.querySelector('[data-sidebar-list-area]')
     if (area) return mount(area, sessions, workspaces, t, translate)
   }, [sessions, workspaces, t, translate])
   return createElement('span', { hidden: true, ref: anchor })
@@ -155,7 +315,7 @@ export function flatRecentSidebar(Official, sessions, workspaces, translate) {
   return function FlatRecentSidebar(props) {
     const active = props.useStore(s => s.groupBy === 'flat' && s.orderBy === 'updated')
     return createElement(
-      Fragment,
+      SidebarRecoveryBoundary,
       null,
       createElement(Official, props),
       active && createElement(FlatMarks, { sessions, workspaces, t: props.t, translate }),

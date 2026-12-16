@@ -9,6 +9,7 @@ import { installFileTabMenu } from './file-tab-menu.js'
 import { installChatFileLinks } from './chat-file-links.js'
 import { installExcelFormatCompat } from './excel-format-compat.js'
 import { installSidebarPerfCompat } from './sidebar-perf-compat.js'
+import { installDesktopReloadShortcut } from './desktop-reload-shortcut.js'
 import { installStreamStallRecovery } from './stream-stall-recovery.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 // 官方原生工作区仍负责列表、状态和菜单；输入框上下键历史由官方 0.3.0 dsh-client-ui-conversation 原生提供。
@@ -24,6 +25,7 @@ export function apply(ctx) {
   ctx.inject(['slots'], scope => installChatFileImages(scope))
   installExcelFormatCompat(ctx)
   installSidebarPerfCompat(ctx)
+  installDesktopReloadShortcut(ctx)
   ctx.inject(['slots'], scope => installChatFileLinks(scope))
   ctx.inject(['slots', 'locale', 'resources'], scope => installFileTabMenu(scope))
   ctx.inject(['slots', 'documentPreviews'], scope => installMediaPreview(scope))

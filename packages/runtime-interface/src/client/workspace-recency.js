@@ -55,22 +55,33 @@ export function installWorkspaceRecency(entry, sessionList) {
     }, [props.useWorkspaces])
     useEffect(() => {
       mounted.add(setEnabled)
-      setEnabled(active)
+      setEnabled(prev => (prev === active ? prev : active))
       return () => mounted.delete(setEnabled)
     }, [])
     const rankedProps = useMemo(() => ({ ...props, useWorkspaces }), [props, useWorkspaces])
     return createElement(original, enabled && ranked ? rankedProps : props)
   }
   Object.defineProperty(WorkspaceRecency, RECENCY, { value: true })
+  let notifyScheduled = false
+  function notifyMounted() {
+    if (notifyScheduled || mounted.size === 0) return
+    notifyScheduled = true
+    const flush = () => {
+      notifyScheduled = false
+      for (const update of mounted) update(prev => (prev === active ? prev : active))
+    }
+    if (typeof queueMicrotask === 'function') queueMicrotask(flush)
+    else flush()
+  }
   // Hot reload restores the original slot and reuses the wrapper in any still-mounted view.
   function mount(currentSessions) {
     sessionList = currentSessions
     active = true
     entry.component = WorkspaceRecency
-    for (const update of mounted) update(true)
+    notifyMounted()
     return () => {
       active = false
-      for (const update of mounted) update(false)
+      notifyMounted()
       if (entry.component === WorkspaceRecency) entry.component = original
     }
   }
