@@ -10,6 +10,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   DESKTOP_RELOAD_IGNORE_SELECTOR,
   shouldHandleDesktopReload,
+  shouldFallbackPageRefreshToReload,
+  installShortcutsPageRefreshFallback,
   installDesktopReloadShortcut,
 } from '../packages/remote-hosts/src/desktop-reload-shortcut.js'
 import {
@@ -121,6 +123,77 @@ test('installDesktopReloadShortcut binds bubble-phase keydown via ctx.effect, in
   assert.equal(typeof cleanup, 'function')
   cleanup()
   assert.equal(win.listenerCount('keydown', false), 0)
+})
+
+test('installShortcutsPageRefreshFallback reloads Desktop window when official page.refresh blocks outside right-sidebar/terminal/modals, and preserves pane refresh & clean dispose', () => {
+  const plainTarget = fakeElement([])
+  const rightPaneTarget = fakeElement(['[data-sidebar-right-session]'])
+  const terminalTarget = fakeElement(['.xterm'])
+  const doc = { activeElement: plainTarget }
+  let paneRefreshes = 0
+  let pageReloads = 0
+
+  const listeners = new Set()
+  const commands = new Map()
+  const shortcuts = {
+    runtime: 'desktop',
+    registry: { commands },
+    catalog: {
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+  }
+
+  // Install BEFORE page.refresh is registered -> catalog subscribe should pick it up dynamically
+  const dispose = installShortcutsPageRefreshFallback(shortcuts, {
+    hostDocument: doc,
+    reload: () => { pageReloads++ },
+  })
+
+  const originalResolve = ({ target }) => {
+    if (target === rightPaneTarget) {
+      return { status: 'handled', run: () => { paneRefreshes++ } }
+    }
+    return { status: 'blocked', reason: 'noRefresh' }
+  }
+  const cmd = { id: 'page.refresh', resolve: originalResolve }
+  commands.set('page.refresh', cmd)
+  for (const fn of listeners) fn()
+
+  assert.notEqual(cmd.resolve, originalResolve)
+
+  // 1. Main chat / editable focus -> official blocks -> fallback reloads full window
+  const resPage = cmd.resolve({ region: 'page', modal: null, target: plainTarget })
+  assert.equal(resPage.status, 'handled')
+  resPage.run()
+  assert.equal(pageReloads, 1)
+
+  const resEditable = cmd.resolve({ region: 'editable', modal: null, target: plainTarget })
+  assert.equal(resEditable.status, 'handled')
+  resEditable.run()
+  assert.equal(pageReloads, 2)
+
+  // 2. Refreshable right-sidebar pane -> official handles -> refreshes pane, NOT whole window
+  const resPane = cmd.resolve({ region: 'page', modal: null, target: rightPaneTarget })
+  assert.equal(resPane.status, 'handled')
+  resPane.run()
+  assert.equal(paneRefreshes, 1)
+  assert.equal(pageReloads, 2)
+
+  // 3. Terminal, modal, menu, iframe/webview, or web runtime -> must NOT reload whole window
+  assert.equal(cmd.resolve({ region: 'terminal', modal: null, target: terminalTarget }).status, 'blocked')
+  assert.equal(cmd.resolve({ region: 'page', modal: 'settings', target: plainTarget }).status, 'blocked')
+  assert.equal(cmd.resolve({ region: 'page', modal: null, target: plainTarget, source: 'menu' }).status, 'blocked')
+  assert.equal(cmd.resolve({ region: 'page', modal: null, target: plainTarget, source: 'webview' }).status, 'blocked')
+  assert.equal(shouldFallbackPageRefreshToReload({ region: 'page', modal: null, target: plainTarget }, 'web', doc), false)
+  assert.equal(pageReloads, 2)
+
+  // 4. Dispose restores exact original resolver
+  dispose()
+  assert.equal(cmd.resolve, originalResolve)
+  assert.equal(listeners.size, 0)
 })
 
 test('SidebarRecoveryBoundary auto-remounts within budget, trips circuit breaker on repeated crashes, and supports manual recovery', () => {
