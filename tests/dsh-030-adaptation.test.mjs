@@ -665,5 +665,59 @@ test('0.3.0 seam #6: models/catalog, permissionPresets/set, subagents/selectMode
   disposeCatalogs()
 })
 
+test('0.3.0-rc.3 / 0.3.x range recognition and remote userQuestions timeout RPC routing', async () => {
+  for (const ver of ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.9', '0.3.0', '0.3.1']) {
+    assert.equal(isWeb030RuntimeVersion(ver), true, `expected ${ver} to match 0.3.x`)
+    assert.equal(isWeb022RuntimeVersion(ver), true, `expected ${ver} to be >=0.2.2`)
+    const resolved = resolveInstalledRuntimeConfig({
+      historyEpoch: { datasetId: 'test-030-rc3', sequenceFormatGeneration: 1, generation: 1 },
+    }, () => ver)
+    assert.equal(resolved.upstreamVersion, ver)
+  }
+  assert.equal(isWeb030RuntimeVersion('0.4.0'), false)
+  assert.equal(HOST_RPC_ALLOWLIST.includes('userQuestions/holdTimeout'), true)
+  assert.equal(HOST_RPC_ALLOWLIST.includes('userQuestions/watchTimeout'), true)
+
+  const remoteCalls = []
+  const remoteStreams = []
+  const hub = createBrowserHostHub({
+    browserVersion: '0.3.0-rc.3',
+    perHost: new Map([
+      ['local', { carrier: { upstreamVersion: '0.3.0-rc.3', call: async () => ({ ok: true, value: {} }), open: async function* () {} }, label: 'Local' }],
+      ['home', {
+        label: 'Home',
+        carrier: {
+          upstreamVersion: '0.3.0-rc.3',
+          async call(endpoint, payload) {
+            remoteCalls.push({ endpoint, payload })
+            return { ok: true, value: { held: true } }
+          },
+          async *open(endpoint, payload) {
+            remoteStreams.push({ endpoint, payload })
+            yield { type: 'countdown', remainingMs: 15000 }
+            yield { type: 'held' }
+          },
+        },
+      }],
+    ]),
+  })
+  const holdRes = await hub.call('userQuestions/holdTimeout', { args: { agentId: 'sess-9__home', id: 'q-1' } })
+  assert.deepEqual(holdRes, { ok: true, value: { held: true } })
+  assert.equal(remoteCalls.length, 1)
+  assert.equal(remoteCalls[0].endpoint, 'userQuestions/holdTimeout')
+  assert.equal(remoteCalls[0].payload.args.agentId, 'sess-9')
+
+  const frames = []
+  for await (const frame of hub.openStream('userQuestions/watchTimeout', { args: { agentId: 'sess-9__home', id: 'q-1' } })) {
+    frames.push(frame)
+  }
+  assert.equal(remoteStreams.length, 1)
+  assert.equal(remoteStreams[0].endpoint, 'userQuestions/watchTimeout')
+  assert.equal(remoteStreams[0].payload.args.agentId, 'sess-9')
+  assert.equal(frames.length, 2)
+  assert.deepEqual(frames[0], { type: 'countdown', remainingMs: 15000 })
+})
+
+
 
 

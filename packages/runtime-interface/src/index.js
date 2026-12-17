@@ -249,7 +249,7 @@ async function * mapReturnedStream(value, mapper) {
 
 /** Validate only the two official contracts covered by this adapter. */
 export function normalizeRuntimeVersion(value = LEGACY_RUNTIME_VERSION) {
-  if (typeof value !== 'string' || !SUPPORTED_RUNTIME_VERSIONS.has(value)) throw new RuntimeInterfaceError('runtime-interface/unsupported-version', 'The upstream runtime version is not supported', { version: value })
+  if (typeof value !== 'string' || (!SUPPORTED_RUNTIME_VERSIONS.has(value) && !isWeb030RuntimeVersion(value))) throw new RuntimeInterfaceError('runtime-interface/unsupported-version', 'The upstream runtime version is not supported', { version: value })
   return value
 }
 export function runtimeCapabilities(version = LEGACY_RUNTIME_VERSION, extra = []) {

@@ -1,5 +1,5 @@
 // Public change history: docs/PUBLIC-CHANGES.md
-import { WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION } from './web-020.js'
+import { WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, isWeb030RuntimeVersion } from './web-020.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { markStreamFailure } from './stream-failure.js'
 
@@ -74,7 +74,7 @@ function sequenceGap(message, expected, actual) {
 
 function normalizeVersion(value, fallback) {
   const version = value ?? fallback
-  if (!SUPPORTED_VERSIONS.has(version)) {
+  if (!SUPPORTED_VERSIONS.has(version) && !isWeb030RuntimeVersion(version)) {
     throw new BrowserStreamError('runtime-interface/unsupported-version', 'The upstream runtime version is not supported', { version })
   }
   return version

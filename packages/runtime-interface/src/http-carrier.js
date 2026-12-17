@@ -410,7 +410,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
             continue
           }
           if (stream.ended) {
-            if (stream.normalEnd && (endpoint === 'job/follow' || endpoint === 'userQuestions/attachWait')) return
+            if (stream.normalEnd && (endpoint === 'job/follow' || endpoint === 'userQuestions/attachWait' || endpoint === 'userQuestions/watchTimeout')) return
             throw new Error('CARRIER_STREAM_ENDED')
           }
           await new Promise(resolve => { wake = resolve })

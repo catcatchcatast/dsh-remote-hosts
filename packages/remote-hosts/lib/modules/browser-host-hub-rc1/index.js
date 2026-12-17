@@ -121,6 +121,8 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'permissionPresets/set',
   'userQuestions/answer',
   'userQuestions/attachWait',
+  'userQuestions/holdTimeout',
+  'userQuestions/watchTimeout',
   'agentPresets/composed',
   'agentPresets/list',
   'agentPresets/read',
@@ -197,7 +199,7 @@ function isDefaultSessionListPayload(payload) {
   }
   return false
 }
-const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'sessionStatus/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', '$events', 'host/inventory'])
+const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'sessionStatus/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', 'userQuestions/watchTimeout', '$events', 'host/inventory'])
 const EVENT_RESULT_ENDPOINT = '$events/result'
 const DIAGNOSTIC_ENDPOINTS = new Set([
   '$events/result',
@@ -244,6 +246,8 @@ const DIRECT_AGENT_ENDPOINTS = new Set([
   'agentTeams/setEnabled',
   'userQuestions/answer',
   'userQuestions/attachWait',
+  'userQuestions/holdTimeout',
+  'userQuestions/watchTimeout',
   'agentPresets/composed',
   'agentPresets/select',
   'agentPreset.select',
@@ -3616,7 +3620,7 @@ export class BrowserHostHub {
     if (!STREAM_ENDPOINTS.has(endpoint)) throw new BrowserHostHubError('browser-host-hub-rc1/not-a-stream', `Endpoint is not a stream: ${endpoint}`, { endpoint })
     this.#validateOpenPayload(endpoint, payload)
     const streamSignal = abortSignalOf(signal)
-    if (endpoint === 'userQuestions/attachWait' || endpoint === 'workspaceFiles/changes') {
+    if (endpoint === 'userQuestions/attachWait' || endpoint === 'userQuestions/watchTimeout' || endpoint === 'workspaceFiles/changes') {
       const hostId = this.#selectHost(endpoint, payload)
       const lifetime = new AbortController()
       const ownedSignal = AbortSignal.any([streamSignal, lifetime.signal])
