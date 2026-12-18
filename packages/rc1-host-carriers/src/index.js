@@ -269,10 +269,13 @@ export function createRemoteHostControl({ seedTargets, createCarrier, WebSocket,
       if (!target) throw new Error('HOST_NOT_FOUND')
       const host = perHost.get(id)
       if (!host || typeof host.raw !== 'function') throw new Error('HOST_NOT_FOUND')
+      if (typeof host.getState === 'function' && host.getState() !== 'connected') throw new Error('RESTART_FAILED')
       const rpcId = randomUUID()
+      const timeoutSignal = AbortSignal.timeout(20_000)
+      const signal = requestSignal ? AbortSignal.any([requestSignal, timeoutSignal]) : timeoutSignal
       const response = await host.raw('/remote-hosts/restart', {
         method: 'POST',
-        signal: requestSignal,
+        signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ type: 'client-request', rpcId, method: 'restart', payload: { hostId: 'local' } }),
       })

@@ -172,7 +172,9 @@ function downloadPairingFile(pairInfo) {
   })
 }
 
-function HostCard({ host, t, busy, onAction, onEdit, onCreatePairingQr }) {
+function HostCard({ host, t, busy, hostAction, onAction, onEdit, onCreatePairingQr }) {
+  const cardBusy = busy || Boolean(hostAction)
+  const restarting = hostAction === 'restart'
   const state = t(`state_${host.state}`) === `state_${host.state}` ? host.state : t(`state_${host.state}`)
   const [pairInfo, setPairInfo] = useState(null)
   const [pairBusy, setPairBusy] = useState(false)
@@ -236,39 +238,39 @@ function HostCard({ host, t, busy, onAction, onEdit, onCreatePairingQr }) {
           <button
             type="button"
             style={button}
-            disabled={busy || !host.restartAvailable}
+            disabled={cardBusy || !host.restartAvailable}
             title={host.restartAvailable ? undefined : t('localRestartUnavailable')}
             onClick={() => onAction('restart', host)}
           >
-            {t('restart')}
+            {restarting ? t('restarting') : t('restart')}
           </button>
         </div>
       )}
       {host.kind === 'remote' && (
         <div style={row}>
-          <button type="button" style={button} disabled={busy} onClick={() => onEdit(host)}>{t('edit')}</button>
-          <button type="button" style={button} disabled={busy} onClick={() => onAction('retry', host)}>{t('retry')}</button>
-          <button type="button" style={button} disabled={busy} onClick={() => onAction('disconnect', host)}>{t('disconnect')}</button>
+          <button type="button" style={button} disabled={cardBusy} onClick={() => onEdit(host)}>{t('edit')}</button>
+          <button type="button" style={button} disabled={cardBusy} onClick={() => onAction('retry', host)}>{t('retry')}</button>
+          <button type="button" style={button} disabled={cardBusy} onClick={() => onAction('disconnect', host)}>{t('disconnect')}</button>
           <button
             type="button"
             style={button}
-            disabled={busy || !host.restartAvailable}
+            disabled={cardBusy || !host.restartAvailable}
             title={host.restartAvailable ? undefined : t('restartUnavailable')}
             onClick={() => onAction('restart', host)}
           >
-            {t('restart')}
+            {restarting ? t('restarting') : t('restart')}
           </button>
           {onCreatePairingQr && (
             <button
               type="button"
               style={button}
-              disabled={busy || pairBusy || host.state !== 'connected'}
+              disabled={cardBusy || pairBusy || host.state !== 'connected'}
               onClick={() => { void generateQr() }}
             >
               {pairInfo ? t('gatewayPairRefresh') : t('gatewayPairMobile')}
             </button>
           )}
-          <button type="button" style={button} disabled={busy} onClick={() => onAction('remove', host)}>{t('remove')}</button>
+          <button type="button" style={button} disabled={cardBusy} onClick={() => onAction('remove', host)}>{t('remove')}</button>
         </div>
       )}
       {pairErr && <p style={muted}>{pairErr}</p>}
@@ -507,12 +509,13 @@ export function RemoteHostsSection({ hostsApi, t }) {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [busyHosts, setBusyHosts] = useState(() => ({}))
   const [exportBusy, setExportBusy] = useState(false)
   const [draft, setDraft] = useState(null)
   const [editingId, setEditingId] = useState(null)
   const [fileError, setFileError] = useState('')
   const fileInputRef = useRef(null)
-  const requests = useRef({ live: true, generation: 0, refreshing: false, mutating: false, exporting: false })
+  const requests = useRef({ live: true, generation: 0, refreshing: false, mutating: false, exporting: false, hostOps: new Set() })
 
   const refresh = useCallback(async () => {
     const state = requests.current
@@ -561,9 +564,12 @@ export function RemoteHostsSection({ hostsApi, t }) {
           const nextHosts = prev.hosts.map(h => {
             const p = byId.get(h.id ?? h.hostId)
             if (!p) return h
-            if (p.state === h.state && p.label === h.label) return h
+            const nextRestartAvailable = h.kind === 'remote'
+              ? (h.enabled !== false && p.state === 'connected')
+              : h.restartAvailable
+            if (p.state === h.state && p.label === h.label && nextRestartAvailable === h.restartAvailable) return h
             changed = true
-            return { ...h, state: p.state, label: p.label }
+            return { ...h, state: p.state, label: p.label, restartAvailable: nextRestartAvailable }
           })
           return changed ? { ...prev, hosts: nextHosts } : prev
         })
@@ -695,8 +701,49 @@ export function RemoteHostsSection({ hostsApi, t }) {
     }
   }
 
+  const runHostAction = async (endpoint, hostId, confirmText) => {
+    const state = requests.current
+    if (!state.live || state.mutating || state.hostOps.has(hostId)) return false
+    if (confirmText && !window.confirm(confirmText)) return false
+    state.hostOps.add(hostId)
+    setBusyHosts(prev => ({ ...prev, [hostId]: endpoint }))
+    try {
+      const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(25_000)
+        : undefined
+      const value = await hostsApi.call(endpoint, { hostId }, signal)
+      if (!state.live) return false
+      setData(prev => {
+        if (!prev || !Array.isArray(value?.hosts)) return value
+        const byId = new Map(value.hosts.map(h => [h.id, h]))
+        const mergedHosts = prev.hosts.map(h => {
+          if (h.id !== hostId && state.hostOps.has(h.id)) return h
+          return byId.get(h.id) ?? h
+        })
+        return { ...value, hosts: mergedHosts }
+      })
+      setError('')
+      return true
+    } catch (reason) {
+      if (!state.live) return false
+      setError(errorText(t, reason.code ?? reason.message))
+      return false
+    } finally {
+      state.hostOps.delete(hostId)
+      if (state.live) {
+        setBusyHosts(prev => {
+          if (!(hostId in prev)) return prev
+          const next = { ...prev }
+          delete next[hostId]
+          return next
+        })
+      }
+    }
+  }
+
   const onAction = (action, host) => {
-    if (action === 'restart') return run('restart', { hostId: host.id }, t('restartConfirm').replace('{label}', host.label))
+    if (action === 'restart') return runHostAction('restart', host.id, t('restartConfirm').replace('{label}', host.label))
+    if (action === 'retry' || action === 'disconnect') return runHostAction(action, host.id)
     if (action === 'remove') return run('remove', { hostId: host.id }, t('removeConfirm').replace('{label}', host.label))
     return run(action, { hostId: host.id })
   }
@@ -743,6 +790,7 @@ export function RemoteHostsSection({ hostsApi, t }) {
           host={host}
           t={t}
           busy={pageBusy}
+          hostAction={busyHosts[host.id]}
           onAction={onAction}
           onEdit={openEdit}
           onCreatePairingQr={host.kind === 'remote' ? target => hostsApi.call('createPairingQr', { hostId: target.id }) : undefined}

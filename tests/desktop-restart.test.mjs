@@ -70,3 +70,61 @@ test('Linux web falls back to localRestartFallback when localRuntime reports una
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('concurrent remote restarts do not block each other or spawn detectTailscale, and offline host fails fast', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { createDispatcher } = await import('../packages/remote-hosts/lib/modules/remote-hosts-settings-rc1/dispatch.js')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-multi-restart-'))
+  try {
+    let tailscaleCalls = 0
+    const started = []
+    let releaseHome
+    const homeGate = new Promise(r => { releaseHome = r })
+    const dispatch = createDispatcher({
+      seedTargets: [
+        { id: 'home', label: 'Home', transport: 'gateway', gatewayUrl: 'https://home.ts.net:58942', tokenFile: '/tmp/home.token', enabled: true },
+        { id: 'ubuntu', label: 'Ubuntu', transport: 'gateway', gatewayUrl: 'https://ubuntu.ts.net:58942', tokenFile: '/tmp/ubuntu.token', enabled: true },
+      ],
+      webPort: 3080,
+      storeFile: join(dir, 'hosts.json'),
+      helperReadable: () => false,
+      detectTailscale: async () => { tailscaleCalls++; return { running: true, tailscaleIp: '100.64.39.114', dnsName: '', certDomains: [], hostName: '' } },
+      control: {
+        snapshot: () => ({ local: { state: 'connected' }, remotes: { home: { state: 'connected' }, ubuntu: { state: 'connected' } } }),
+        async restart(hostId) {
+          started.push(hostId)
+          if (hostId === 'home') await homeGate
+        },
+      },
+    })
+    const pHome = dispatch('restart', { hostId: 'home' })
+    const pUbuntu = dispatch('restart', { hostId: 'ubuntu' })
+    const ubuntuRes = await pUbuntu
+    assert.equal(ubuntuRes.ok, true)
+    assert.deepEqual(started, ['home', 'ubuntu'])
+    assert.equal(ubuntuRes.value.hosts.find(h => h.id === 'ubuntu').restartState, 'requested')
+    releaseHome()
+    const homeRes = await pHome
+    assert.equal(homeRes.ok, true)
+    assert.equal(tailscaleCalls, 0)
+
+    // Offline host fails fast without calling raw()
+    const lifetime = new AbortController()
+    const perHost = new Map()
+    let rawCalled = 0
+    const ctrl = createRemoteHostControl({
+      seedTargets: [{ id: 'offline-host', label: 'Off', transport: 'gateway', gatewayUrl: 'https://off.ts.net:58942', tokenFile: '/tmp/off.token' }],
+      perHost,
+      runtimeInterface: {},
+      lifetime: lifetime.signal,
+    })
+    perHost.set('offline-host', { getState: () => 'offline', close() {}, async raw() { rawCalled++; return Response.json({}) } })
+    await assert.rejects(ctrl.restart('offline-host'), /RESTART_FAILED/)
+    assert.equal(rawCalled, 0)
+    lifetime.abort()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

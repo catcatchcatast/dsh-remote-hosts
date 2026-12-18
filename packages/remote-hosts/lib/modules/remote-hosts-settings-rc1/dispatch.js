@@ -302,8 +302,11 @@ export function createDispatcher(deps) {
     return { available: false }
   }
 
-  async function status() {
-    const [uiState, ts] = await Promise.all([readState(), readTailscale(false)])
+  async function status({ skipTailscale = false } = {}) {
+    const [uiState, ts] = await Promise.all([
+      readState(),
+      skipTailscale ? Promise.resolve(cachedTailscale) : readTailscale(false),
+    ])
     const list = mergeTargets(seedTargets, uiState.targets, uiState.removed)
     const live = control.snapshot()
     const local = live.local ?? {}
@@ -464,7 +467,7 @@ export function createDispatcher(deps) {
         ? () => localRuntime.restart()
         : (typeof localRestartFallback === 'function' ? () => localRestartFallback() : null)
       if (!doRestart) throw new Error('RESTART_UNSUPPORTED')
-      const snapshot = await status()
+      const snapshot = await status({ skipTailscale: true })
       await doRestart()
       return {
         ...snapshot,
@@ -475,7 +478,11 @@ export function createDispatcher(deps) {
     const current = list.find(target => target.id === hostId)
     if (!current) throw new Error('HOST_NOT_FOUND')
     await control.restart(hostId, signal)
-    return status()
+    const snapshot = await status({ skipTailscale: true })
+    return {
+      ...snapshot,
+      hosts: snapshot.hosts.map(host => host.id === hostId ? { ...host, restartState: 'requested' } : host),
+    }
   }
 
   async function updateStandardGateway(payload, signal) {
