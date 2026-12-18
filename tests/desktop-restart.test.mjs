@@ -33,3 +33,40 @@ test('forward one local-only restart over the gateway transport', async () => {
   assert.equal(calls, 2)
   lifetime.abort()
 })
+
+test('Linux web falls back to localRestartFallback when localRuntime reports unavailable', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { createDispatcher } = await import('../packages/remote-hosts/lib/modules/remote-hosts-settings-rc1/dispatch.js')
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-linux-restart-'))
+  try {
+    let fallbackCalls = 0
+    let nativeCalls = 0
+    const dispatch = createDispatcher({
+      seedTargets: [],
+      webPort: 3080,
+      storeFile: join(dir, 'hosts.json'),
+      helperReadable: () => false,
+      control: { snapshot: () => ({ local: { state: 'connected' }, remotes: {} }) },
+      localRuntime: {
+        status: () => ({ available: false, state: 'unavailable' }),
+        restart: async () => { nativeCalls++; throw new Error('LOCAL_RESTART_UNAVAILABLE') },
+      },
+      localRestartFallback: () => { fallbackCalls++ },
+    })
+    const st = await dispatch('status', {})
+    assert.equal(st.ok, true)
+    const local = st.value.hosts.find(h => h.id === 'local')
+    assert.equal(local.restartAvailable, true)
+    assert.equal(local.restartState, 'ready')
+
+    const res = await dispatch('restart', { hostId: 'local' })
+    assert.equal(res.ok, true)
+    assert.equal(fallbackCalls, 1)
+    assert.equal(nativeCalls, 0)
+    assert.equal(res.value.hosts.find(h => h.id === 'local').restartState, 'requested')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

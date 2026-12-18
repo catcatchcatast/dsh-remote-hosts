@@ -18,12 +18,21 @@ function helperReadable(port) {
 }
 
 function linuxSystemdRestart() {
-  const child = spawn('systemctl', ['--user', 'restart', 'dsh-web.service'], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-  })
-  child.unref?.()
+  const env = { ...process.env }
+  if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function') {
+    env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`
+  }
+  setTimeout(() => {
+    try {
+      const child = spawn('systemctl', ['--user', 'restart', '--no-block', 'dsh-web.service'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env,
+      })
+      child.unref?.()
+    } catch { /* ignore spawn error after reply */ }
+  }, 150).unref?.()
 }
 
 export function apply(ctx) {

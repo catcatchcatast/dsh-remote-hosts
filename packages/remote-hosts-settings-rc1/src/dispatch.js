@@ -294,8 +294,11 @@ export function createDispatcher(deps) {
   }
 
   function localRestartCapability() {
-    if (typeof localRuntime?.status === 'function') return localRuntime.status()
-    if (typeof localRestartFallback === 'function') return { available: true }
+    if (typeof localRuntime?.status === 'function') {
+      const capability = localRuntime.status()
+      if (capability?.available === true || typeof localRestartFallback !== 'function') return capability
+    }
+    if (typeof localRestartFallback === 'function') return { available: true, state: 'ready' }
     return { available: false }
   }
 
@@ -455,7 +458,9 @@ export function createDispatcher(deps) {
     assertRestartPayload(payload)
     const hostId = requireHostId(payload)
     if (hostId === 'local') {
-      const doRestart = typeof localRuntime?.restart === 'function'
+      const nativeReady = typeof localRuntime?.restart === 'function'
+        && (typeof localRuntime?.status !== 'function' || localRuntime.status()?.available === true)
+      const doRestart = nativeReady
         ? () => localRuntime.restart()
         : (typeof localRestartFallback === 'function' ? () => localRestartFallback() : null)
       if (!doRestart) throw new Error('RESTART_UNSUPPORTED')

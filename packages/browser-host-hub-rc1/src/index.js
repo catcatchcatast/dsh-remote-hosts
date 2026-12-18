@@ -3727,14 +3727,21 @@ export function apply(ctx, options = {}) {
   const localRuntime = runtimeInterface?.localRuntime
   const linuxSystemdRestart = process.platform === 'linux'
     ? () => {
-        const child = spawn('systemctl', ['--user', 'restart', 'dsh-web.service'], {
+        const env = { ...process.env }
+        if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function') {
+          env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`
+        }
+        const child = spawn('systemctl', ['--user', 'restart', '--no-block', 'dsh-web.service'], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
+          env,
         })
         child.unref?.()
       }
     : null
+  const hasNativeLocalRestart = () => typeof localRuntime?.restart === 'function'
+    && (typeof localRuntime?.status !== 'function' || localRuntime.status()?.available === true)
   const officialWebServerTransport = (() => {
     const WebServerClass = ctx.webServer?.constructor
     const CordisContext = ctx?.constructor
@@ -3797,12 +3804,8 @@ export function apply(ctx, options = {}) {
       } catch {}
       return ''
     },
-    onRestartLocal: typeof localRuntime?.restart === 'function'
-      ? () => localRuntime.restart()
-      : linuxSystemdRestart,
-    isRestartAvailable: typeof localRuntime?.status === 'function'
-      ? () => localRuntime.status()?.available === true
-      : () => Boolean(linuxSystemdRestart),
+    onRestartLocal: () => (hasNativeLocalRestart() ? localRuntime.restart() : linuxSystemdRestart?.()),
+    isRestartAvailable: () => hasNativeLocalRestart() || Boolean(linuxSystemdRestart),
     bffOptions: options,
     streamOptions: {
       maxFrameBytes: options.maxFrameBytes ?? options.maxResponseBytes,
