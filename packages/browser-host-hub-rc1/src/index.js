@@ -76,7 +76,7 @@ export const inject = ['perHost', 'webServer', 'runtimeInterface']
  * Do not replace this set with a path prefix check.
  */
 export const HOST_RPC_ALLOWLIST = Object.freeze([
-  ...ADMIN_CATALOG_ENDPOINTS,
+  ...ADMIN_CATALOG_ENDPOINTS.filter(endpoint => !endpoint.startsWith('pluginManager/')),
   ...WORKSPACE_FILE_ENDPOINTS,
   ...OFFICE_TO_PDF_ENDPOINTS,
   'host/describe',

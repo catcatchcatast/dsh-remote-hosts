@@ -429,10 +429,21 @@ test('LOAD157s: browser bootstrap passes schedule/* and other official local API
     assert.equal(fetchCalls.at(-1).url, `http://127.0.0.1:53579/api/${ep}`)
   }
 
-  // 2. Allowlisted pluginManager/listBundles STILL routes through BFF prefix
-  const bffBody = JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'pluginManager/listBundles', payload: { args: {} } })
-  await transport.fetch('http://127.0.0.1:53579/api/pluginManager/listBundles', { method: 'POST', body: bffBody })
-  assert.equal(fetchCalls.at(-1).url, 'http://127.0.0.1:53579/api/browser-host-hub-rc1/pluginManager/listBundles')
+  // 2. Local profile pluginManager/listBundles & listPlugins pass directly to /api/pluginManager/*
+  for (const [ep, payload] of [
+    ['pluginManager/listBundles', { args: { options: {} } }],
+    ['pluginManager/listPlugins', { args: {} }],
+  ]) {
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'r1', method: ep, payload })
+    const resp = await transport.fetch(`http://127.0.0.1:53579/api/${ep}`, { method: 'POST', body })
+    assert.equal(resp.status, 200)
+    assert.equal(fetchCalls.at(-1).url, `http://127.0.0.1:53579/api/${ep}`)
+  }
+
+  // 2b. Host-scoped allowlisted endpoints in direct-local namespaces (e.g. models/catalog) STILL route through BFF prefix
+  const bffBody = JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'models/catalog', payload: { args: {} } })
+  await transport.fetch('http://127.0.0.1:53579/api/models/catalog', { method: 'POST', body: bffBody })
+  assert.equal(fetchCalls.at(-1).url, 'http://127.0.0.1:53579/api/browser-host-hub-rc1/models/catalog')
 
   // 3. Local official streaming endpoints (remoteAccess/follow, mcpManager/watch) route via openLocalAccountStream
   const items = []

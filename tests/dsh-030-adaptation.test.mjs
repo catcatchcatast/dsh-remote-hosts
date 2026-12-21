@@ -14,7 +14,7 @@ import {
   officeUpstreamEndpoint,
   wrapHostCarrier,
 } from '../packages/runtime-interface/src/index.js'
-import { adminCatalogResult } from '../packages/runtime-interface/src/admin-catalog-wire.js'
+import { adminCatalogRequest, adminCatalogResult, extractDescriptorResultSchema } from '../packages/runtime-interface/src/admin-catalog-wire.js'
 import { bindAgentPresetTargets } from '../packages/runtime-interface/src/client/agent-presets.js'
 import { bindHostModelCatalogs } from '../packages/runtime-interface/src/client/model-catalog.js'
 import { createBrowserBootstrapScript, createBrowserHostHub, handleBffRequest, HOST_RPC_ALLOWLIST } from '../packages/browser-host-hub-rc1/src/index.js'
@@ -717,6 +717,38 @@ test('0.3.0-rc.3 / 0.3.x range recognition and remote userQuestions timeout RPC 
   assert.equal(frames.length, 2)
   assert.deepEqual(frames[0], { type: 'countdown', remainingMs: 15000 })
 })
+
+test('0.3.0-rc.4 pluginManager/listBundles options contract, ResultValue spec.create fallback, and direct-local routing', () => {
+  // 1. pluginManager/listBundles and pluginManager/listPlugins bypass BFF allowlist and go direct-local
+  assert.equal(HOST_RPC_ALLOWLIST.includes('pluginManager/listBundles'), false)
+  assert.equal(HOST_RPC_ALLOWLIST.includes('pluginManager/listPlugins'), false)
+  assert.equal(HOST_RPC_ALLOWLIST.includes('permissionPresets/catalog'), true)
+
+  // 2. adminCatalogRequest accepts 0.3.0-rc.4 { args: { options: {} } } and { args: { options: { names } } }
+  assert.deepEqual(adminCatalogRequest('pluginManager/listBundles', { args: {} }, '0.3.0-rc.4'), { args: {} })
+  assert.deepEqual(adminCatalogRequest('pluginManager/listBundles', { args: { options: {} } }, '0.3.0-rc.4'), { args: {} })
+  assert.deepEqual(adminCatalogRequest('pluginManager/listBundles', { args: { options: {} } }, '0.3.0-rc.3'), { args: {} })
+  assert.deepEqual(
+    adminCatalogRequest('pluginManager/listBundles', { args: { options: { names: ['dsh-remote-hosts'] } } }, '0.3.0-rc.4'),
+    { args: { options: { names: ['dsh-remote-hosts'] } } },
+  )
+  assert.throws(
+    () => adminCatalogRequest('pluginManager/listBundles', { args: { bogus: 1 } }, '0.3.0-rc.4'),
+    err => err?.code === 'runtime-interface/protocol-error',
+  )
+  assert.throws(
+    () => adminCatalogRequest('pluginManager/listBundles', { args: { options: { names: [123] } } }, '0.3.0-rc.4'),
+    err => err?.code === 'runtime-interface/protocol-error',
+  )
+
+  // 3. extractDescriptorResultSchema supports both legacy result.create and 0.3.0-rc.4 ResultValue result.spec.create
+  const legacySchema = { kind: 'legacy' }
+  const rc4SpecSchema = { kind: 'rc4-spec' }
+  assert.equal(extractDescriptorResultSchema({ result: { create: () => legacySchema } }), legacySchema)
+  assert.equal(extractDescriptorResultSchema({ result: { spec: { create: () => rc4SpecSchema } } }), rc4SpecSchema)
+  assert.equal(extractDescriptorResultSchema({ result: {} }), undefined)
+})
+
 
 
 
