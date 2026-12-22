@@ -1,7 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 
 const CACHE_VERSION = 3
 const MAX_PERSISTED_ITEMS_PER_HOST = 10_000
@@ -144,6 +144,24 @@ export function createDirectoryCache({
     return payload
   }
 
+  async function cleanupStaleTempFiles() {
+    if (!cacheFile) return
+    try {
+      const dir = dirname(cacheFile)
+      const prefix = `${basename(cacheFile)}.`
+      const entries = await readdir(dir)
+      const cutoff = Date.now() - 60_000
+      for (const name of entries) {
+        if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue
+        const full = join(dir, name)
+        try {
+          const info = await stat(full)
+          if (info.isFile() && info.mtimeMs < cutoff) await unlink(full)
+        } catch { /* ignore concurrent removal */ }
+      }
+    } catch { /* ignore missing cache dir */ }
+  }
+
   async function flushAsync() {
     if (persisting || !persistPending || !cacheFile) return
     persisting = true
@@ -153,8 +171,13 @@ export function createDirectoryCache({
         const dir = dirname(cacheFile)
         await mkdir(dir, { recursive: true })
         const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
-        await writeFile(tmp, JSON.stringify(buildPayload()), 'utf8')
-        await rename(tmp, cacheFile)
+        try {
+          await writeFile(tmp, JSON.stringify(buildPayload()), 'utf8')
+          await rename(tmp, cacheFile)
+        } catch (err) {
+          await unlink(tmp).catch(() => {})
+          throw err
+        }
       }
     } catch { /* disk index cache is purely an acceleration layer */ }
     finally {
@@ -173,8 +196,13 @@ export function createDirectoryCache({
       const dir = dirname(cacheFile)
       mkdirSync(dir, { recursive: true })
       const tmp = `${cacheFile}.${process.pid}.${Date.now()}.tmp`
-      writeFileSync(tmp, JSON.stringify(buildPayload()), 'utf8')
-      renameSync(tmp, cacheFile)
+      try {
+        writeFileSync(tmp, JSON.stringify(buildPayload()), 'utf8')
+        renameSync(tmp, cacheFile)
+      } catch (err) {
+        try { unlinkSync(tmp) } catch {}
+        throw err
+      }
     } catch { /* disk index cache is purely an acceleration layer */ }
   }
 
@@ -190,6 +218,10 @@ export function createDirectoryCache({
   }
 
   loadFromDisk()
+  if (cacheFile) {
+    const cleanupTimer = setTimeout(() => { void cleanupStaleTempFiles() }, 1_000)
+    cleanupTimer.unref?.()
+  }
 
   return {
     getFresh(hostId, now = Date.now()) {

@@ -173,7 +173,7 @@ const ALLOWLIST = new Set(HOST_RPC_ALLOWLIST)
 const AGGREGATE_UNARY = new Set(['session/list', 'session/search'])
 const MAX_SESSION_LIST_SNAPSHOTS = 64
 const DEFAULT_AGGREGATE_HOST_TIMEOUT_MS = 2_500
-const DEFAULT_HYDRATED_FAST_BOUNDARY_MS = 250
+const DEFAULT_HYDRATED_FAST_BOUNDARY_MS = 60
 const DEFAULT_SESSION_LIST_REFRESH_TIMEOUT_MS = 60_000
 const DIRECTORY_MUTATION_ENDPOINTS = new Set([
   'session/create',
@@ -813,21 +813,90 @@ export function mapHistoryRecords(records, { upstreamVersion, hostId, browserVer
 }
 export const decodeHistoryRecords = mapHistoryRecords
 
-function mapSessionListItem(item, hostId, codec) {
+const IDLE_LIST_OMITTED_PROJECTION_KEYS = new Set([
+  'tokenUsage',
+  'modelSelection',
+  'subagentTiming',
+  'permissions',
+])
+
+function isEmptyUserQuestionsProjection(value) {
+  return isRecord(value)
+    && Array.isArray(value.active) && value.active.length === 0
+    && (!Array.isArray(value.settled) || value.settled.length === 0)
+}
+
+function isEmptyInboxProjection(value) {
+  return isRecord(value)
+    && (!Array.isArray(value['next-turn']) || value['next-turn'].length === 0)
+    && (!Array.isArray(value['next-step']) || value['next-step'].length === 0)
+}
+
+function slimIdleListProjections(projections, activeRawIds) {
+  if (!isRecord(projections) || !isRecord(projections.values)) return projections
+  const rawValues = projections.values
+  let trimmed = false
+  const nextValues = {}
+  for (const [key, val] of Object.entries(rawValues)) {
+    if (IDLE_LIST_OMITTED_PROJECTION_KEYS.has(key)) {
+      trimmed = true
+      continue
+    }
+    if (key === 'userQuestions' && isEmptyUserQuestionsProjection(val)) {
+      trimmed = true
+      continue
+    }
+    if (key === 'inbox' && isEmptyInboxProjection(val)) {
+      trimmed = true
+      continue
+    }
+    if (key === 'subagentCatalog' && Array.isArray(val)) {
+      const hasActiveChild = activeRawIds !== undefined && val.some(entry => typeof entry?.id === 'string' && activeRawIds.has(entry.id))
+      if (!hasActiveChild) {
+        trimmed = true
+        continue
+      }
+    }
+    nextValues[key] = val
+  }
+  return trimmed ? { ...projections, values: nextValues } : projections
+}
+
+function isHistoricalStoppedSubagent(item) {
+  return isRecord(item)
+    && item.origin === 'subagent'
+    && item.running !== true
+    && item.agentAvailable !== true
+}
+
+function mapSessionListItem(item, hostId, codec, { slimIdle = false, activeRawIds } = {}) {
   if (!isRecord(item)) return item
   const result = { ...item }
   if (typeof result.sessionId === 'string') result.sessionId = codec.encodeCompositeId(hostId, result.sessionId)
   if (typeof result.parentSessionId === 'string') result.parentSessionId = codec.encodeCompositeId(hostId, result.parentSessionId)
-  if (result.projections !== undefined) result.projections = scopeProjection(result.projections, hostId, codec)
+  if (result.projections !== undefined) {
+    const baseProjections = slimIdle && item.running !== true && item.agentAvailable !== true
+      ? slimIdleListProjections(result.projections, activeRawIds)
+      : result.projections
+    result.projections = scopeProjection(baseProjections, hostId, codec)
+  }
   return result
 }
 
-function mapSessionListValue(value, hostId, codec) {
+export function mapSessionListValue(value, hostId, codec) {
   if (!isRecord(value) || !Array.isArray(value.items)) return value
-  return {
-    ...value,
-    items: value.items.map(item => mapSessionListItem(item, hostId, codec))
+  const activeRawIds = new Set()
+  for (const item of value.items) {
+    if (isRecord(item) && (item.running === true || item.agentAvailable === true) && typeof item.sessionId === 'string') {
+      activeRawIds.add(item.sessionId)
+    }
   }
+  const items = []
+  for (const item of value.items) {
+    if (isHistoricalStoppedSubagent(item)) continue
+    items.push(mapSessionListItem(item, hostId, codec, { slimIdle: true, activeRawIds }))
+  }
+  return { ...value, items }
 }
 
 function mapSessionEvent(raw, hostId, codec) {
@@ -2019,6 +2088,7 @@ export class BrowserHostHub {
   #directoryCache
   #directoryCacheTtlMs = 0
   #prewarmLifetime
+  #prewarmedHosts = new Set()
   #controlCoalesceMs = DEFAULT_CONTROL_COALESCE_MS
   #activityCoalesceMs = DEFAULT_ACTIVITY_COALESCE_MS
 
@@ -2027,16 +2097,18 @@ export class BrowserHostHub {
   closeDirectoryCache() {
     this.#prewarmLifetime?.abort()
     this.#prewarmLifetime = undefined
+    this.#prewarmedHosts.clear()
     this.#directoryCache?.close()
   }
 
   prewarmDirectory() {
-    if (this.#prewarmLifetime) return
-    this.#prewarmLifetime = new AbortController()
+    if (!this.#prewarmLifetime) this.#prewarmLifetime = new AbortController()
     const signal = this.#prewarmLifetime.signal
     const payload = { args: { _request: {} } }
     const requestKey = JSON.stringify(payload)
     for (const entry of this.#entries()) {
+      if (this.#prewarmedHosts.has(entry.hostId)) continue
+      this.#prewarmedHosts.add(entry.hostId)
       void this.#boundedSessionListHostCall(payload, signal, entry.hostId, requestKey, undefined, true, false).catch(() => {})
     }
   }
@@ -2484,7 +2556,7 @@ export class BrowserHostHub {
     for (const target of refresh.targets) {
       if (target.delivered || target.waiting) continue
       if (target.pageId && target.deferred && (target.state === undefined || target.hostState?.ready !== true)) continue
-      if (refresh.deferred && (!target.pageId || target.deferred) && refresh.result?.ok === true) {
+      if (refresh.deferred && !refresh.unchangedFromHydrated && (!target.pageId || target.deferred) && refresh.result?.ok === true) {
         if (target.state?.directoryRefresh) {
           if ((target.deferred || target.hostState.directoryPending) && target.hostState.ready && target.hostState.generation === target.generation) {
             target.state.queue.push({ hostId: refresh.hostId, generation: target.generation, frame: { type: 'directory-refresh' } })
@@ -2569,7 +2641,11 @@ export class BrowserHostHub {
           refresh.result = result
           if (this.#sessionListRefreshes.get(cacheKey) === refresh && !refresh.expired && !refresh.invalidated && result.ok === true) {
             this.#rememberSessionListSnapshot(cacheKey, result.value, hostId, startVersions)
-            if (defaultList) this.#directoryCache?.recordAuthoritative(hostId, result.value)
+            if (defaultList && this.#directoryCache) {
+              const wasHydrated = this.#directoryCache.getFallback(hostId)?.hydratedFromDisk === true
+              const { changed } = this.#directoryCache.recordAuthoritative(hostId, result.value)
+              if (wasHydrated && !changed) refresh.unchangedFromHydrated = true
+            }
           }
           this.#publishSessionListRefresh(cacheKey, refresh)
           return result
@@ -3819,7 +3895,10 @@ export function apply(ctx, options = {}) {
     const disposers = []
     try {
       if (options.registerBff !== false) disposers.push(registerBff(webRuntime, hub, { ...options, perHost }))
-      disposers.push(ctx.on('remote-hosts/host-added', () => hub.refreshHostSubscriptions()))
+      disposers.push(ctx.on('remote-hosts/host-added', () => {
+        hub.refreshHostSubscriptions()
+        if (options.prewarmDirectory !== false) hub.prewarmDirectory()
+      }))
       disposers.push(registerHostInventory(webRuntime, perHost))
       hub.filePreviewCache()
       disposers.push(() => hub.closeFilePreviews())

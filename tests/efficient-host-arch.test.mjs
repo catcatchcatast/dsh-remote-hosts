@@ -280,7 +280,7 @@ test('Primitive C: materialized directory cache delivers instant full list on co
 
 
 import { createDirectoryCache } from '../packages/browser-host-hub-rc1/src/directory-cache.js'
-import { encodeCompositeId } from '../packages/browser-host-hub-rc1/src/index.js'
+import { encodeCompositeId, mapSessionListValue } from '../packages/browser-host-hub-rc1/src/index.js'
 import { apply as applyInteractions } from '../packages/mobile-interactions-compat-rc1/src/index.js'
 import { createCarrier } from '../packages/runtime-interface/src/http-carrier.js'
 import { createDiagnosticJournal } from '../packages/runtime-interface/src/diagnostics.js'
@@ -818,4 +818,161 @@ test('LOAD157m: lazyCarrier releases probe leadership on 401 auth-refused and no
   assert.equal(carrier.getState(), 'connected')
   assert.equal(connectAttempt, 2, 'fresh entry created after 401 drop')
   life.abort()
+})
+
+test('cold-start optimization: mapSessionListValue prunes historical stopped subagents and slims idle non-sidebar projections', () => {
+  const codec = { encodeCompositeId: (h, id) => (h === 'local' ? id : `${id}__${h}`) }
+  const input = {
+    items: [
+      {
+        sessionId: 'top-idle',
+        running: false,
+        agentAvailable: false,
+        updatedAt: 1000,
+        projections: {
+          kind: 'cached',
+          asOfSeq: 10,
+          values: {
+            title: 'Idle Top Session',
+            sessionListMetadata: { blank: false, lastPromptAt: 1000 },
+            workingDirectory: '/work',
+            agentPreset: 'standard',
+            tokenUsage: { uncachedInputTokens: 999999 },
+            modelSelection: { provider: 'p', model: 'm' },
+            subagentTiming: { totalMs: 5000 },
+            permissions: { preset: 'default' },
+            userQuestions: { active: [], settled: [] },
+            inbox: { 'next-turn': [], 'next-step': [] },
+            subagentCatalog: [{ id: 'sub-dead', mode: 'one-shot', label: 'old' }],
+          },
+        },
+      },
+      {
+        sessionId: 'top-parent-with-running-child',
+        running: false,
+        agentAvailable: false,
+        updatedAt: 2000,
+        projections: {
+          kind: 'sequenced',
+          asOfSeq: 20,
+          values: {
+            title: 'Parent With Live Child',
+            userQuestions: { active: [{ id: 'q1' }], settled: [] },
+            subagentCatalog: [{ id: 'sub-live', mode: 'continuable', label: 'live' }],
+            tokenUsage: { uncachedInputTokens: 123 },
+          },
+        },
+      },
+      {
+        sessionId: 'top-running',
+        running: true,
+        agentAvailable: true,
+        updatedAt: 3000,
+        projections: {
+          kind: 'sequenced',
+          asOfSeq: 30,
+          values: {
+            title: 'Active Running',
+            tokenUsage: { uncachedInputTokens: 456 },
+            modelSelection: { provider: 'p', model: 'm' },
+            subagentCatalog: [{ id: 'sub-x', mode: 'continuable' }],
+          },
+        },
+      },
+      {
+        sessionId: 'forked-user',
+        parentSessionId: 'top-idle',
+        running: false,
+        agentAvailable: false,
+        updatedAt: 1500,
+        projections: { kind: 'cached', asOfSeq: 5, values: { title: 'Forked User Chat', tokenUsage: { uncachedInputTokens: 50 } } },
+      },
+      {
+        sessionId: 'side-chat-1',
+        parentSessionId: 'top-idle',
+        origin: 'side',
+        running: false,
+        agentAvailable: false,
+        updatedAt: 1600,
+      },
+      {
+        sessionId: 'sub-dead',
+        parentSessionId: 'top-idle',
+        origin: 'subagent',
+        running: false,
+        agentAvailable: false,
+        updatedAt: 900,
+        projections: { kind: 'cached', asOfSeq: 4, values: { title: 'Dead Subagent', tokenUsage: { uncachedInputTokens: 888 } } },
+      },
+      {
+        sessionId: 'sub-live',
+        parentSessionId: 'top-parent-with-running-child',
+        origin: 'subagent',
+        running: true,
+        agentAvailable: true,
+        updatedAt: 2500,
+        projections: { kind: 'sequenced', asOfSeq: 8, values: { title: 'Live Subagent', tokenUsage: { uncachedInputTokens: 77 } } },
+      },
+    ],
+  }
+
+  const out = mapSessionListValue(input, 'ubuntu', codec)
+  const ids = out.items.map(i => i.sessionId)
+  assert.deepEqual(ids, [
+    'top-idle__ubuntu',
+    'top-parent-with-running-child__ubuntu',
+    'top-running__ubuntu',
+    'forked-user__ubuntu',
+    'side-chat-1__ubuntu',
+    'sub-live__ubuntu',
+  ], 'only historical stopped origin=subagent is pruned; forks, side-chats, and live subagents stay')
+
+  const idleProj = out.items[0].projections.values
+  assert.equal(idleProj.title, 'Idle Top Session')
+  assert.deepEqual(idleProj.sessionListMetadata, { blank: false, lastPromptAt: 1000 })
+  assert.equal(idleProj.workingDirectory, '/work')
+  assert.equal(idleProj.agentPreset, 'standard')
+  assert.equal('tokenUsage' in idleProj, false)
+  assert.equal('modelSelection' in idleProj, false)
+  assert.equal('subagentTiming' in idleProj, false)
+  assert.equal('permissions' in idleProj, false)
+  assert.equal('userQuestions' in idleProj, false)
+  assert.equal('inbox' in idleProj, false)
+  assert.equal('subagentCatalog' in idleProj, false)
+
+  const parentProj = out.items[1].projections.values
+  assert.deepEqual(parentProj.userQuestions, { active: [{ id: 'q1' }], settled: [] }, 'non-empty userQuestions kept')
+  assert.deepEqual(parentProj.subagentCatalog, [{ id: 'sub-live__ubuntu', mode: 'continuable', label: 'live' }], 'subagentCatalog kept when a child is active')
+  assert.equal('tokenUsage' in parentProj, false)
+
+  const runningProj = out.items[2].projections.values
+  assert.deepEqual(runningProj.tokenUsage, { uncachedInputTokens: 456 }, 'running session keeps full projections untouched')
+  assert.deepEqual(runningProj.modelSelection, { provider: 'p', model: 'm' })
+})
+
+test('cold-start optimization: prewarmDirectory warms newly added remote hosts once without duplicating existing hosts', async () => {
+  let localCalls = 0
+  let homeCalls = 0
+  const perHost = new Map([
+    ['local', {
+      upstreamVersion: '0.3.0-rc.4',
+      async call(ep) { if (ep === 'session/list') localCalls++; return { ok: true, value: { items: [] } } },
+      async *open() {},
+    }],
+  ])
+  const hub = new BrowserHostHub({ perHost, directoryCacheTtlMs: 30_000 })
+  hub.prewarmDirectory()
+  await delay(30)
+  assert.equal(localCalls, 1)
+
+  perHost.set('home', {
+    upstreamVersion: '0.3.0-rc.4',
+    async call(ep) { if (ep === 'session/list') homeCalls++; return { ok: true, value: { items: [] } } },
+    async *open() {},
+  })
+  hub.prewarmDirectory()
+  await delay(30)
+  assert.equal(localCalls, 1, 'already-prewarmed local host is not re-prewarmed')
+  assert.equal(homeCalls, 1, 'newly added remote host is prewarmed immediately')
+  hub.closeDirectoryCache()
 })
