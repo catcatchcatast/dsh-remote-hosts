@@ -818,6 +818,45 @@ test('HMR cascade prevention: runtime-interface top-level inject excludes hot-re
   assert.equal(r2.value.items[0].sessionId, 'v2-after-hmr', 'existing runtimeInterface instance must seamlessly route to hot-swapped sessionController')
   const p2 = await provided.mobileHost.presets()
   assert.equal(p2.presets[0].id, 'p2-after-hmr', 'existing runtimeInterface instance must seamlessly route to hot-swapped agentPresets')
+
+  // 3. Real Cordis 4.2 Context strict inject guard + live fiber reload test
+  const { Context } = await import('@deepseek-ai/cordis')
+  const cordisCtx = new Context()
+  cordisCtx.provide('typertGateway', { on() { return () => {} } })
+  cordisCtx.provide('webServer', { host: '127.0.0.1', port: 54322 })
+  cordisCtx.provide('connection', {
+    browserPeer: {},
+    admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+    requestRejection: () => undefined,
+    authenticatedUrl: base => `${base}?token=t`,
+    rpc: { handle: () => () => {} },
+  })
+  const riFiber = cordisCtx.plugin({ name: 'runtime-interface', inject: runtimeInterfaceInject, apply: applyRuntimeInterface }, {
+    upstreamVersion: '0.3.0-rc.4',
+    historyEpoch: { datasetId: 'cordis-hmr', sequenceFormatGeneration: 4, generation: 1 },
+  })
+  await riFiber.await()
+  const riInstance = cordisCtx.get('runtimeInterface')
+  assert.ok(riInstance, 'real Cordis Context must boot runtimeInterface before sessionController mounts')
+
+  // Mount sessionController v1, then dispose & remount v2 -> runtimeInterface fiber must NOT dispose!
+  const sc1 = cordisCtx.plugin({
+    name: 'mock-sc-1',
+    apply(c) { c.provide('sessionController', { async list() { return { ok: true, value: { items: [{ sessionId: 'cordis-v1' }] } } } }) },
+  })
+  await sc1.await()
+  assert.equal((await riInstance.session.list({ _request: {} })).value.items[0].sessionId, 'cordis-v1')
+
+  await sc1.dispose()
+  const sc2 = cordisCtx.plugin({
+    name: 'mock-sc-2',
+    apply(c) { c.provide('sessionController', { async list() { return { ok: true, value: { items: [{ sessionId: 'cordis-v2' }] } } } }) },
+  })
+  await sc2.await()
+  assert.equal(cordisCtx.get('runtimeInterface'), riInstance, 'runtimeInterface instance identity must remain unchanged across sessionController reload')
+  assert.equal((await riInstance.session.list({ _request: {} })).value.items[0].sessionId, 'cordis-v2')
+  await sc2.dispose()
+  await riFiber.dispose()
 })
 
 

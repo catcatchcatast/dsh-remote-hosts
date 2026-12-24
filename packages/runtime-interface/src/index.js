@@ -1330,9 +1330,10 @@ export async function apply(ctx, options = {}) {
   })
   let hostServices, defaultModelServices, directoryServices
   const hotReloadableNames = ['sessionController', 'workspaceController', 'jobController', 'subagents', 'commands', 'goals', 'agentPresets', 'sessionPersistence']
+  const readContextService = serviceName => (typeof ctx.get === 'function' ? ctx.get(serviceName) : ctx[serviceName])
   const liveServices = Object.create(null)
   for (const serviceName of hotReloadableNames) {
-    liveServices[serviceName] = ctx.get?.(serviceName) ?? ctx[serviceName]
+    liveServices[serviceName] = readContextService(serviceName)
     if (typeof ctx.inject === 'function') {
       ctx.inject([serviceName], bound => {
         const instance = bound[serviceName]
@@ -1341,7 +1342,7 @@ export async function apply(ctx, options = {}) {
       })
     }
   }
-  const resolveLive = serviceName => liveServices[serviceName] ?? ctx.get?.(serviceName) ?? ctx[serviceName]
+  const resolveLive = serviceName => liveServices[serviceName] ?? readContextService(serviceName)
   const live = serviceName => liveServiceProxy(() => resolveLive(serviceName))
 // Public change history: docs/PUBLIC-CHANGES.md
   ctx.inject(['agents'], bound => {
