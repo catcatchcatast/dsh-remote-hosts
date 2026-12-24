@@ -13,6 +13,8 @@ import {
   createRuntimeInterface,
   officeUpstreamEndpoint,
   wrapHostCarrier,
+  inject as runtimeInterfaceInject,
+  apply as applyRuntimeInterface,
 } from '../packages/runtime-interface/src/index.js'
 import { adminCatalogRequest, adminCatalogResult, extractDescriptorResultSchema } from '../packages/runtime-interface/src/admin-catalog-wire.js'
 import { bindAgentPresetTargets } from '../packages/runtime-interface/src/client/agent-presets.js'
@@ -747,6 +749,75 @@ test('0.3.0-rc.4 pluginManager/listBundles options contract, ResultValue spec.cr
   assert.equal(extractDescriptorResultSchema({ result: { create: () => legacySchema } }), legacySchema)
   assert.equal(extractDescriptorResultSchema({ result: { spec: { create: () => rc4SpecSchema } } }), rc4SpecSchema)
   assert.equal(extractDescriptorResultSchema({ result: {} }), undefined)
+})
+
+test('HMR cascade prevention: runtime-interface top-level inject excludes hot-reloadable controllers and survives sessionController hot-swap', async () => {
+  // 1. Only stable core transport services may be in top-level inject
+  assert.deepEqual([...runtimeInterfaceInject].sort(), ['connection', 'typertGateway', 'webServer'])
+  for (const forbidden of ['sessionController', 'workspaceController', 'subagents', 'commands', 'goals', 'agentPresets', 'sessionPersistence', 'agentDefaultModel', 'llm']) {
+    assert.equal(runtimeInterfaceInject.includes(forbidden), false, `${forbidden} must not be top-level injected`)
+  }
+
+  // 2. Simulate Cordis HMR hot-swapping sessionController & agentPresets without disposing runtimeInterface
+  const subscribers = new Map()
+  let currentSessionCtrl = { async list() { return { ok: true, value: { items: [{ sessionId: 'v1' }] } } } }
+  let currentPresets = { async remoteExportList() { return { ok: true, value: { presets: [{ id: 'p1' }], authorable: false, hasDocument: false } } } }
+  let provided
+  const services = {
+    typertGateway: { on() { return () => {} } },
+    webServer: { host: '127.0.0.1', port: 54321 },
+    connection: {
+      browserPeer: {},
+      admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+      requestRejection: () => undefined,
+      authenticatedUrl: base => `${base}?token=t`,
+      rpc: { handle: () => () => {} },
+    },
+    get sessionController() { return currentSessionCtrl },
+    get agentPresets() { return currentPresets },
+    workspaceController: { async list() { return { ok: true, value: { workspaces: [] } } } },
+    subagents: {},
+    commands: {},
+    goals: {},
+    sessionPersistence: {},
+  }
+  const fakeCtx = {
+    ...services,
+    get: name => services[name],
+    provide(name, value) { if (name === 'runtimeInterface') provided = value },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.length === 1) {
+        const key = deps[0]
+        if (key === 'configEditor') return { dispose() {} }
+        const cleanup = cb({ [key]: services[key], effect: () => () => {} })
+        subscribers.set(key, { cb, cleanup })
+      }
+      return { dispose() {} }
+    },
+  }
+  await applyRuntimeInterface(fakeCtx, {
+    upstreamVersion: '0.3.0-rc.4',
+    historyEpoch: { datasetId: 'test-hmr', sequenceFormatGeneration: 4, generation: 1 },
+  })
+  assert.ok(provided, 'runtimeInterface must be provided')
+  const r1 = await provided.session.list({ _request: {} })
+  assert.equal(r1.value.items[0].sessionId, 'v1')
+  const p1 = await provided.mobileHost.presets()
+  assert.equal(p1.presets[0].id, 'p1')
+
+  // Hot-swap sessionController & agentPresets (dispose old -> mount new) WITHOUT re-running applyRuntimeInterface
+  subscribers.get('sessionController')?.cleanup?.()
+  currentSessionCtrl = { async list() { return { ok: true, value: { items: [{ sessionId: 'v2-after-hmr' }] } } } }
+  subscribers.get('sessionController')?.cb?.({ sessionController: currentSessionCtrl })
+
+  subscribers.get('agentPresets')?.cleanup?.()
+  currentPresets = { async remoteExportList() { return { ok: true, value: { presets: [{ id: 'p2-after-hmr' }], authorable: false, hasDocument: false } } } }
+  subscribers.get('agentPresets')?.cb?.({ agentPresets: currentPresets })
+
+  const r2 = await provided.session.list({ _request: {} })
+  assert.equal(r2.value.items[0].sessionId, 'v2-after-hmr', 'existing runtimeInterface instance must seamlessly route to hot-swapped sessionController')
+  const p2 = await provided.mobileHost.presets()
+  assert.equal(p2.presets[0].id, 'p2-after-hmr', 'existing runtimeInterface instance must seamlessly route to hot-swapped agentPresets')
 })
 
 

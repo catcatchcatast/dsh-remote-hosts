@@ -82,18 +82,25 @@ export function createSubagentCatalogReader(service, agentRegistry, ErrorType) {
 
 /** Preserve the stable direct-parent ports at the official 022 boundary. */
 export function adaptSubagents022(service, session, ErrorType) {
-  const native = name => typeof service?.[name] === 'function' ? service[name].bind(service) : undefined
   return {
-    remoteExportList: native('remoteExportList'),
-    prompt: native('prompt'),
-    listChildren: native('listChildren') ?? async function(parentSessionId, signal) {
+    remoteExportList(...args) {
+      if (typeof service?.remoteExportList === 'function') return service.remoteExportList(...args)
+      throw new ErrorType('runtime-interface/capability-unavailable', 'remoteExportList is unavailable on the official runtime', { method: 'remoteExportList' })
+    },
+    prompt(...args) {
+      if (typeof service?.prompt === 'function') return service.prompt(...args)
+      throw new ErrorType('runtime-interface/capability-unavailable', 'prompt is unavailable on the official runtime', { method: 'prompt' })
+    },
+    async listChildren(parentSessionId, signal) {
+      if (typeof service?.listChildren === 'function') return service.listChildren(parentSessionId, signal)
       const block = await session.projections({ sessionId: parentSessionId }, signal)
       if (block?.kind !== 'sequenced' || !Object.hasOwn(block.values, 'subagentCatalog')) {
         throw new ErrorType('SUBAGENT_CONTROL_PROJECTIONS_UNAVAILABLE', 'Exact subagent catalog projection is unavailable')
       }
       return block.values.subagentCatalog
     },
-    interruptByParent: native('interruptByParent') ?? function(childSessionId, parentSessionId, mode) {
+    interruptByParent(childSessionId, parentSessionId, mode) {
+      if (typeof service?.interruptByParent === 'function') return service.interruptByParent(childSessionId, parentSessionId, mode)
       if (mode !== 'continuable' || [childSessionId, parentSessionId].some(id =>
         typeof id !== 'string' || !id || id.length > 4096 || id.includes('\0'))) {
         throw new ErrorType('gateway/bad-request', 'Subagent interrupt address is invalid')

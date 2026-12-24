@@ -91,8 +91,11 @@ export {
   STREAM_FAILURE_STAGES,
 } from './stream-failure.js'
 export const name = 'runtime-interface'
-// Current connection.rpc.handle binds routes through its calling owner's webServer capability.
-export const inject = ['typertGateway', 'webServer', 'sessionController', 'workspaceController', 'connection', 'subagents', 'commands', 'goals', 'agentPresets', 'sessionPersistence']
+// Keep top-level inject strictly on core transport services so Cordis HMR of
+// hot-reloadable services (agentDefaultModel -> sessionController, presets,
+// subagents, commands, goals) does not cascade-dispose runtime-interface and
+// dsh-remote-hosts (which would drop all streams and clear client titles).
+export const inject = ['typertGateway', 'webServer', 'connection']
 
 export const RUNTIME_INTERFACE_VERSION = 1
 export const LEGACY_RUNTIME_VERSION = '0.1.2-rc.1'
@@ -157,6 +160,29 @@ function sequence(value, label) {
   if (!Number.isSafeInteger(value) || value < -1 || Object.is(value, -0)) throw new RuntimeInterfaceError('runtime-interface/invalid-sequence', `${label} must be a safe integer no smaller than -1`)
   return value
 }
+function liveServiceProxy(resolve) {
+  return new Proxy(Object.create(null), {
+    get(_target, prop) {
+      const current = resolve()
+      if (current == null) return undefined
+      const value = Reflect.get(current, prop, current)
+      return typeof value === 'function' ? value.bind(current) : value
+    },
+    has(_target, prop) {
+      const current = resolve()
+      return current != null && Reflect.has(current, prop)
+    },
+    ownKeys() {
+      const current = resolve()
+      return current != null ? Reflect.ownKeys(current) : []
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      const current = resolve()
+      return current != null ? Reflect.getOwnPropertyDescriptor(current, prop) : undefined
+    },
+  })
+}
+
 function createPort(service, methods, label, invoke, prepare) {
   if (!isRecord(service)) throw new TypeError(`${label} is required`)
   const port = Object.create(null)
@@ -934,10 +960,11 @@ function canonicalSessionPort(service, version, hostId, mobileAssistant, session
       ? [prepareSessionFollowRequest(args[0], version, { forceAssistantStream: version !== LEGACY_RUNTIME_VERSION }), ...args.slice(1)]
       : args
   })
-  if (typeof service?.modelCatalog === 'function' || modelController === undefined) return base
+  if (modelController === undefined) return base
   return Object.freeze({
     ...base,
     modelCatalog(...args) {
+      if (typeof service?.modelCatalog === 'function') return base.modelCatalog(...args)
       const controller = typeof modelController === 'function' ? modelController() : modelController
       if (typeof controller?.catalog !== 'function') {
         throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'modelCatalog is unavailable on the official runtime', { method: 'modelCatalog' })
@@ -1218,8 +1245,18 @@ export class RuntimeInterface {
     this.#registerHostInteractions = state => registerHostInteractionProtocol({ webServer, connection: this.connection, state, send: this.hostInteractions.respond })
     const stableSubagents = isWeb022RuntimeVersion(this.#version) ? adaptSubagents022(subagents, this.session, RuntimeInterfaceError) : subagents
     const subagentPort = createPort(stableSubagents ?? {}, SUBAGENT_METHODS, 'subagents', (_method, value) => mapReturnedValue(value, result => upstreamToCanonicalWire(result, { hostId: this.#hostId, upstreamVersion: this.#version, endpoint: 'subagents/list' })))
-    this.subagents = isWebRuntimeVersion(this.#version) && typeof stableSubagents?.remoteExportList !== 'function' && typeof stableSubagents?.listChildren === 'function'
-      ? Object.freeze({ ...subagentPort, remoteExportList: createSubagentCatalogReader(stableSubagents, subagentAgents, RuntimeInterfaceError) })
+    const catalogReader = isWebRuntimeVersion(this.#version)
+      ? createSubagentCatalogReader(stableSubagents, subagentAgents, RuntimeInterfaceError)
+      : undefined
+    this.subagents = catalogReader
+      ? Object.freeze({
+          ...subagentPort,
+          remoteExportList(...args) {
+            if (typeof subagents?.remoteExportList === 'function') return subagentPort.remoteExportList(...args)
+            if (typeof stableSubagents?.listChildren === 'function') return catalogReader(...args)
+            return subagentPort.remoteExportList(...args)
+          },
+        })
       : subagentPort
     this.#localBootstrapEndpoint = createLocalBootstrapEndpoint({ webServer, connection: this.connection })
     this.localRuntime = localRuntime ?? createLocalRuntimeRestart({ descriptor: localRuntimeDescriptor, appExit, webServer })
@@ -1292,6 +1329,20 @@ export async function apply(ctx, options = {}) {
     })
   })
   let hostServices, defaultModelServices, directoryServices
+  const hotReloadableNames = ['sessionController', 'workspaceController', 'jobController', 'subagents', 'commands', 'goals', 'agentPresets', 'sessionPersistence']
+  const liveServices = Object.create(null)
+  for (const serviceName of hotReloadableNames) {
+    liveServices[serviceName] = ctx.get?.(serviceName) ?? ctx[serviceName]
+    if (typeof ctx.inject === 'function') {
+      ctx.inject([serviceName], bound => {
+        const instance = bound[serviceName]
+        liveServices[serviceName] = instance
+        return () => { if (liveServices[serviceName] === instance) liveServices[serviceName] = undefined }
+      })
+    }
+  }
+  const resolveLive = serviceName => liveServices[serviceName] ?? ctx.get?.(serviceName) ?? ctx[serviceName]
+  const live = serviceName => liveServiceProxy(() => resolveLive(serviceName))
 // Public change history: docs/PUBLIC-CHANGES.md
   ctx.inject(['agents'], bound => {
     hostServices = bound
@@ -1310,12 +1361,13 @@ export async function apply(ctx, options = {}) {
     getController: () => directoryServices?.directoryPickerController,
   })
   const appExit = ctx.get?.('appExit')
+  const liveSessionPersistence = live('sessionPersistence')
   const runtimeInterface = createRuntimeInterface({
-    sessionController: ctx.sessionController,
+    sessionController: live('sessionController'),
     modelController: () => ctx.get?.('modelController'),
     sessionQuery: () => ctx.get?.('sessionQuery'),
-    workspaceController: ctx.workspaceController,
-    jobController: ctx.get?.('jobController'),
+    workspaceController: live('workspaceController'),
+    jobController: live('jobController'),
     connection: ctx.connection,
     resolveEntryUrl(baseUrl) {
       if (typeof ctx.emit !== 'function' || !ctx.webServer) return undefined
@@ -1326,18 +1378,18 @@ export async function apply(ctx, options = {}) {
     typertGateway: ctx.typertGateway,
     managementBinding: bindManagementConnection(ctx, ctx.connection, config.upstreamVersion),
     diagnostics: createDiagnosticJournal({ file: join(process.env.DSH_HOME?.trim() || join(homedir(), ".dsh"), "diagnostics", `remote-hosts-${ctx.webServer.port}.jsonl`) }),
-    subagents: ctx.subagents,
+    subagents: live('subagents'),
     subagentAgents: () => ctx.get?.('agents'),
-    commands: ctx.commands,
-    goals: ctx.goals,
-    agentPresets: ctx.agentPresets,
-    sessionPersistence: ctx.sessionPersistence,
+    commands: live('commands'),
+    goals: live('goals'),
+    agentPresets: live('agentPresets'),
+    sessionPersistence: liveSessionPersistence,
     forkInboxIsolation: createForkInboxIsolationPort(ctx, {
       upstreamVersion: config.upstreamVersion,
-      persistence: createSessionPersistencePort({ service: ctx.sessionPersistence, ErrorType: RuntimeInterfaceError }),
+      persistence: createSessionPersistencePort({ service: liveSessionPersistence, ErrorType: RuntimeInterfaceError }),
     }),
     mobileHost: createMobileHostPort({
-      agentPresets: ctx.agentPresets,
+      get agentPresets() { return resolveLive('agentPresets') },
       get agents() { return hostServices?.agents },
       get agentDefaultModel() { return defaultModelServices?.agentDefaultModel },
       get directoryPickerController() { return mobileDirectory },

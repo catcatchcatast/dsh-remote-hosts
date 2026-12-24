@@ -398,3 +398,89 @@ test('compiled dsh-remote-hosts lib/client.js registers stream stall recovery cl
   for (const d of disposers.reverse()) d()
   assert.equal(h.windowListeners.get('unhandledrejection')?.size ?? 0, 0)
 })
+
+test('title-recovery guard auto-refreshes when reconnect clears titles or list refresh fails, with zero overhead on healthy lists', async () => {
+  const h = createBootstrapHarness({ stallTimeoutMs: 200 })
+  const listeners = new Set()
+  let snapshot = {
+    state: 'idle',
+    phase: 'ready',
+    items: [
+      { sessionId: 's1', title: 'Real Title', blank: false },
+      { sessionId: 's2', title: 'Another Title', blank: false },
+    ],
+  }
+  let refreshCalls = 0
+  let restoreOnAttempt = 2
+  const emit = next => {
+    snapshot = next
+    for (const fn of [...listeners]) fn()
+  }
+  const fakeSessions = {
+    list: {
+      getSnapshot: () => snapshot,
+      subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn) },
+    },
+    async refresh() {
+      refreshCalls += 1
+      if (refreshCalls < restoreOnAttempt) {
+        emit({
+          state: 'error',
+          phase: 'ready',
+          items: [
+            { sessionId: 's1', blank: false },
+            { sessionId: 's2', blank: false },
+          ],
+        })
+        return
+      }
+      emit({
+        state: 'idle',
+        phase: 'ready',
+        items: [
+          { sessionId: 's1', title: 'Restored Title 1', blank: false },
+          { sessionId: 's2', title: 'Restored Title 2', blank: false },
+        ],
+      })
+    },
+  }
+
+  const dispose = installStreamStallRecovery(null, {
+    hostGlobal: h.sandbox,
+    sessions: fakeSessions,
+    titleRecoveryDelaysMs: [15, 25, 40],
+  })
+
+  // 1. Healthy titled list arms zero retries
+  await wait(35)
+  assert.equal(refreshCalls, 0)
+
+  // 2. Simulate handleConnected() -> store.clear() followed by a failed refreshList() -> all visible items untitled & state=error
+  emit({
+    state: 'error',
+    phase: 'ready',
+    items: [
+      { sessionId: 's1', blank: false },
+      { sessionId: 's2', blank: false },
+    ],
+  })
+  await wait(90)
+  assert.equal(refreshCalls, 2, 'must retry with bounded backoff until titles recover')
+  assert.equal(snapshot.items[0].title, 'Restored Title 1')
+
+  // 3. Simulate idle ready snapshot where titles were wiped without error
+  restoreOnAttempt = 3
+  emit({
+    state: 'idle',
+    phase: 'ready',
+    items: [
+      { sessionId: 's1', blank: false },
+      { sessionId: 's2', blank: false },
+    ],
+  })
+  await wait(50)
+  assert.equal(refreshCalls, 3, 'must also recover idle-but-all-untitled list after prior titled state')
+  assert.equal(snapshot.items[0].title, 'Restored Title 1')
+
+  dispose()
+})
