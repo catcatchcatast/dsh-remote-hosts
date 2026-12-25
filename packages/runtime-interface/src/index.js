@@ -21,8 +21,8 @@ export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_EN
 export { createWorkspaceFileReader, cachedWorkspaceResponse } from './workspace-file-reader.js'
 export { convertPreviewVideo, convertPreviewOffice } from './preview-conversion.js'
 // Public change history: docs/PUBLIC-CHANGES.md
-import { WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb022RuntimeVersion, isModernWebRuntimeVersion, isWebRuntimeVersion, toolResultEvent, canonicalControl, canonicalControlFrames, browserControl, readLegacyProjections, legacyJobRows } from './web-020.js'
-export { WEB_020_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb022RuntimeVersion, canonicalControlFrames, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from './web-020.js'
+import { WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, WEB_040_ALPHA1_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb040RuntimeVersion, isWeb030PlusRuntimeVersion, isWeb022RuntimeVersion, isModernWebRuntimeVersion, isWebRuntimeVersion, toolResultEvent, canonicalControl, canonicalControlFrames, browserControl, readLegacyProjections, legacyJobRows } from './web-020.js'
+export { WEB_020_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION, WEB_040_ALPHA1_RUNTIME_VERSION, isWeb030RuntimeVersion, isWeb040RuntimeVersion, isWeb030PlusRuntimeVersion, isWeb022RuntimeVersion, canonicalControlFrames, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from './web-020.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { createHostInteractionSource, createInteractionPeerClient, registerHostInteractionProtocol } from './host-interactions.js'
 // Public change history: docs/PUBLIC-CHANGES.md
@@ -105,7 +105,7 @@ export const HISTORY_EPOCH_HEADER = 'x-dsh-history-epoch'
 export const LEGACY_HISTORY_EPOCH = 'legacy'
 
 const SUPPORTED_RUNTIME_VERSIONS = new Set([LEGACY_RUNTIME_VERSION, CURRENT_RUNTIME_VERSION, WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION])
-const SESSION_METHODS = Object.freeze(['attachment', 'cancel', 'canOpenWorkspacePath', 'control', 'create', 'follow', 'fork', 'list', 'modelCatalog', 'page', 'events', 'prompt', 'rename', 'search', 'selectModel', 'updateQueue', 'projections'])
+const SESSION_METHODS = Object.freeze(['attachment', 'cancel', 'canOpenWorkspacePath', 'control', 'create', 'follow', 'fork', 'list', 'modelCatalog', 'page', 'events', 'prompt', 'rename', 'resumeQueue', 'search', 'selectModel', 'updateQueue', 'projections'])
 const CONNECTION_METHODS = Object.freeze(['authenticatedUrl', 'requestRejection'])
 const SUBAGENT_METHODS = Object.freeze(['remoteExportList', 'prompt', 'interruptByParent'])
 const HISTORY_ENDPOINTS = new Set(['session/page', 'session/events', 'session/follow'])
@@ -275,7 +275,7 @@ async function * mapReturnedStream(value, mapper) {
 
 /** Validate only the two official contracts covered by this adapter. */
 export function normalizeRuntimeVersion(value = LEGACY_RUNTIME_VERSION) {
-  if (typeof value !== 'string' || (!SUPPORTED_RUNTIME_VERSIONS.has(value) && !isWeb030RuntimeVersion(value))) throw new RuntimeInterfaceError('runtime-interface/unsupported-version', 'The upstream runtime version is not supported', { version: value })
+  if (typeof value !== 'string' || (!SUPPORTED_RUNTIME_VERSIONS.has(value) && !isWeb030PlusRuntimeVersion(value))) throw new RuntimeInterfaceError('runtime-interface/unsupported-version', 'The upstream runtime version is not supported', { version: value })
   return value
 }
 export function runtimeCapabilities(version = LEGACY_RUNTIME_VERSION, extra = []) {
@@ -764,11 +764,13 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
       const state = makeState(); state.sessionHistory = HISTORY_ENDPOINTS.has(endpoint)
       if (!isWebRuntimeVersion(version) && endpoint === 'session/projections') return { ok: true, value: await readLegacyProjections(carrier, mapRequest(endpoint, canonicalRequest)?.args?.request, signal) }
       if (!isWebRuntimeVersion(version) && endpoint.startsWith('job/')) throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'This host has no independent job output or kill interface', { endpoint })
-      const upstreamEndpoint = (endpoint === 'models/catalog' && !isWeb030RuntimeVersion(version))
+      const upstreamEndpoint = (endpoint === 'models/catalog' && !isWeb030PlusRuntimeVersion(version))
         ? 'session/modelCatalog'
-        : (endpoint === 'session/modelCatalog' && isWeb030RuntimeVersion(version))
+        : (endpoint === 'session/modelCatalog' && isWeb030PlusRuntimeVersion(version))
           ? 'models/catalog'
-          : endpoint
+          : (endpoint === 'session/page' && isWeb040RuntimeVersion(version))
+            ? 'session/events'
+            : endpoint
       return mapResult(endpoint, await carrier.call(upstreamEndpoint, mapRequest(endpoint, canonicalRequest), signal), state)
     },
     async *open(endpoint, canonicalRequest, signal, { diagnosticOwner = 'interface', batchedControl = false } = {}) {
@@ -960,9 +962,22 @@ function canonicalSessionPort(service, version, hostId, mobileAssistant, session
       ? [prepareSessionFollowRequest(args[0], version, { forceAssistantStream: version !== LEGACY_RUNTIME_VERSION }), ...args.slice(1)]
       : args
   })
-  if (modelController === undefined) return base
-  return Object.freeze({
+  const withHistoryCompat = {
     ...base,
+    page(...args) {
+      if (typeof service?.page === 'function') return base.page(...args)
+      if (typeof service?.events === 'function') return base.events(...args)
+      return base.page(...args)
+    },
+    events(...args) {
+      if (typeof service?.events === 'function') return base.events(...args)
+      if (typeof service?.page === 'function') return base.page(...args)
+      return base.events(...args)
+    },
+  }
+  if (modelController === undefined) return Object.freeze(withHistoryCompat)
+  return Object.freeze({
+    ...withHistoryCompat,
     modelCatalog(...args) {
       if (typeof service?.modelCatalog === 'function') return base.modelCatalog(...args)
       const controller = typeof modelController === 'function' ? modelController() : modelController

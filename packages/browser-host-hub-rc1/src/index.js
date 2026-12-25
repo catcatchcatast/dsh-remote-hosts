@@ -93,6 +93,8 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'workspace/unarchiveSession',
   'workspace/pinSession',
   'workspace/unpinSession',
+  'workspace/checkResources',
+  'workspace/updateEnvironment',
   'workspace/follow',
   'session/create',
   'session/rename',
@@ -115,6 +117,7 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'session/modelCatalog',
   'session/selectModel',
   'session/updateQueue',
+  'session/resumeQueue',
   'session/attachment',
   'sessionStatus/mark',
   'sessionStatus/follow',
@@ -124,6 +127,7 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'userQuestions/holdTimeout',
   'userQuestions/watchTimeout',
   'agentPresets/composed',
+  'agentPresets/label',
   'agentPresets/list',
   'agentPresets/read',
   'agentPresets/select',
@@ -237,6 +241,7 @@ const SESSION_ENDPOINTS = new Set([
   'session/cancel',
   'session/selectModel',
   'session/updateQueue',
+  'session/resumeQueue',
   'session/attachment',
   'permissionPresets/set',
   'agentPresets/select',
@@ -249,6 +254,7 @@ const DIRECT_AGENT_ENDPOINTS = new Set([
   'userQuestions/holdTimeout',
   'userQuestions/watchTimeout',
   'agentPresets/composed',
+  'agentPresets/label',
   'agentPresets/select',
   'agentPreset.select',
   'commands/execute',
@@ -808,7 +814,7 @@ export function mapHistoryRecords(records, { upstreamVersion, hostId, browserVer
   return canonicalToBrowserWire(upstreamToCanonicalWire({ records }, {
     upstreamVersion,
     hostId,
-    endpoint: 'session/page',
+    endpoint: 'session/events',
   }), browserVersion).records
 }
 export const decodeHistoryRecords = mapHistoryRecords
@@ -973,10 +979,13 @@ function mapUnaryValue(endpoint, value, hostId, codec) {
 
 function mergeWorkspaceBaselines(values) {
   const items = []
+  const environments = []
+  let hasEnvironments = false
   const archivedSessionIds = []
   const pins = []
   const seenPins = new Set()
   const seenItems = new Set()
+  const seenEnvironments = new Set()
   const seenArchived = new Set()
   for (const value of values) {
     if (!isRecord(value)) continue
@@ -986,13 +995,22 @@ function mergeWorkspaceBaselines(values) {
       seenItems.add(key)
       items.push(item)
     }
+    if (Array.isArray(value.environments)) {
+      hasEnvironments = true
+      for (const env of value.environments) {
+        const key = isRecord(env) && typeof env.environmentId === 'string' ? env.environmentId : `${environments.length}`
+        if (seenEnvironments.has(key)) continue
+        seenEnvironments.add(key)
+        environments.push(env)
+      }
+    }
     for (const id of value.pins ?? []) if (!seenPins.has(id)) { seenPins.add(id); pins.push(id) }
     for (const id of value.archivedSessionIds ?? []) if (!seenArchived.has(id)) {
       seenArchived.add(id)
       archivedSessionIds.push(id)
     }
   }
-  return { items, archivedSessionIds, pins, workspaceState: true }
+  return { items, ...(hasEnvironments ? { environments } : {}), archivedSessionIds, pins, workspaceState: true }
 }
 
 function mergeControlBaselines(values) {
@@ -1015,6 +1033,7 @@ function cloneMutableBaseline(endpoint, value) {
   if (endpoint === 'workspace/follow') {
     return {
       items: Array.isArray(value?.items) ? [...value.items] : [],
+      ...(Array.isArray(value?.environments) ? { environments: [...value.environments] } : {}),
       archivedSessionIds: Array.isArray(value?.archivedSessionIds) ? [...value.archivedSessionIds] : [],
       pins: Array.isArray(value?.pins) ? [...value.pins] : [],
     }
@@ -1045,6 +1064,13 @@ function applyAggregateIncrement(endpoint, state, frame) {
       state.archivedSessionIds = frame.archivedSessionIds
     } else if (frame.type === 'pins') {
       state.pins = frame.pins
+    } else if (frame.type === 'environment' && isRecord(frame.environment)) {
+      if (!Array.isArray(state.environments)) state.environments = []
+      const index = state.environments.findIndex(item => item.environmentId === frame.environment.environmentId)
+      if (index < 0) state.environments.push(frame.environment)
+      else state.environments[index] = frame.environment
+    } else if (frame.type === 'environmentRemoved') {
+      if (Array.isArray(state.environments)) state.environments = state.environments.filter(item => item.environmentId !== frame.environmentId)
     }
     return state
   }
@@ -1084,6 +1110,16 @@ function replacementIncrements(endpoint, previous, next, combined, batchedContro
     for (const item of previous.items) if (!nextIds.has(item.workspaceId)) updates.push({ type: 'remove', workspaceId: item.workspaceId })
     for (const workspace of next.items) {
       if (!isDeepStrictEqual(prevById.get(workspace.workspaceId), workspace)) updates.push({ type: 'upsert', workspace })
+    }
+    if (Array.isArray(previous.environments) || Array.isArray(next.environments)) {
+      const prevEnvs = Array.isArray(previous.environments) ? previous.environments : []
+      const nextEnvs = Array.isArray(next.environments) ? next.environments : []
+      const prevEnvById = new Map(prevEnvs.map(item => [item.environmentId, item]))
+      const nextEnvIds = new Set(nextEnvs.map(item => item.environmentId))
+      for (const env of prevEnvs) if (!nextEnvIds.has(env.environmentId)) updates.push({ type: 'environmentRemoved', environmentId: env.environmentId })
+      for (const environment of nextEnvs) {
+        if (!isDeepStrictEqual(prevEnvById.get(environment.environmentId), environment)) updates.push({ type: 'environment', environment })
+      }
     }
     updates.push({ type: 'order', workspaceIds: combined.items.map(item => item.workspaceId) })
     updates.push({ type: 'archived', archivedSessionIds: combined.archivedSessionIds })
@@ -1546,13 +1582,15 @@ export function createBrowserBootstrapScript(options = {}) {
     'sessionSkillCatalog/',
     'sessionToolResults/',
     'settingsController/',
+    'speech/',
     'speechController/',
     'terminal/',
     'terminalController/',
     'toolResults/',
     'userQuestions/',
     'web/',
-    'workspaceChanges/'
+    'workspaceChanges/',
+    'worktreeUi/'
   ]);
   const DIRECT_LOCAL_API_NAMESPACES=new Set(DIRECT_LOCAL_API_PREFIXES.map(prefix=>prefix.slice(0,-1)));
   const isDirectLocalApi=endpoint=>{
@@ -2519,9 +2557,9 @@ export class BrowserHostHub {
   }
 
   #recordWorkspaceFrame(hostId, frame) {
-    if (frame?.type === 'baseline') this.#workspacePins.set(hostId, frame.value?.pins ?? [])
+    if (frame?.type === 'baseline' || frame?.type === 'replace') this.#workspacePins.set(hostId, frame.value?.pins ?? [])
     else if (frame?.type === 'pins') this.#workspacePins.set(hostId, frame.pins)
-    if (frame?.type === 'baseline') this.#recordArchivedSessionIds(hostId, frame.value?.archivedSessionIds)
+    if (frame?.type === 'baseline' || frame?.type === 'replace') this.#recordArchivedSessionIds(hostId, frame.value?.archivedSessionIds)
     else if (frame?.type === 'archived') this.#recordArchivedSessionIds(hostId, frame.archivedSessionIds)
   }
 
@@ -2996,7 +3034,7 @@ export class BrowserHostHub {
         const frame = packet.frame
         if (endpoint === 'workspace/follow') this.#recordWorkspaceFrame(packet.hostId, frame)
         if (endpoint === 'session/control') this.#recordControlFrame(packet.hostId, frame)
-        if (frame?.type === 'baseline') {
+        if (frame?.type === 'baseline' || (endpoint === 'workspace/follow' && frame?.type === 'replace')) {
           if (coalesceControl) dropControlHost(packet.hostId)
           const previous = baselineByHost.get(packet.hostId) ?? emptyValue()
           baselineByHost.set(packet.hostId, cloneMutableBaseline(endpoint, frame.value))

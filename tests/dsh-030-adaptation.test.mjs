@@ -7,7 +7,10 @@ import { Readable } from 'node:stream'
 import vm from 'node:vm'
 import {
   WEB_030_RC2_RUNTIME_VERSION,
+  WEB_040_ALPHA1_RUNTIME_VERSION,
   isWeb030RuntimeVersion,
+  isWeb040RuntimeVersion,
+  isWeb030PlusRuntimeVersion,
   isWeb022RuntimeVersion,
   resolveInstalledRuntimeConfig,
   createRuntimeInterface,
@@ -857,6 +860,187 @@ test('HMR cascade prevention: runtime-interface top-level inject excludes hot-re
   assert.equal((await riInstance.session.list({ _request: {} })).value.items[0].sessionId, 'cordis-v2')
   await sc2.dispose()
   await riFiber.dispose()
+})
+
+test('0.4.0 forward compatibility: version recognition, session/page<->events fallback, new RPC routing, and workspace environments', async () => {
+  // 1. Version recognition preserves 0.3.x and accepts 0.4.x alpha/rc/stable
+  assert.equal(WEB_040_ALPHA1_RUNTIME_VERSION, '0.4.0-alpha.1')
+  assert.equal(isWeb040RuntimeVersion('0.4.0-alpha.1'), true)
+  assert.equal(isWeb040RuntimeVersion('0.4.0'), true)
+  assert.equal(isWeb040RuntimeVersion('0.3.0-rc.5'), false)
+  assert.equal(isWeb030PlusRuntimeVersion('0.3.0-rc.5'), true)
+  assert.equal(isWeb030PlusRuntimeVersion('0.4.0-alpha.1'), true)
+  assert.equal(isWeb022RuntimeVersion('0.4.0-alpha.1'), true)
+  assert.equal(officeUpstreamEndpoint('officeToPdf/render', '0.4.0-alpha.1'), 'officeKit/render')
+
+  const resolved040 = resolveInstalledRuntimeConfig({
+    historyEpoch: { datasetId: 'test-040', sequenceFormatGeneration: 4, generation: 1 },
+  }, () => '0.4.0-alpha.1')
+  assert.equal(resolved040.upstreamVersion, '0.4.0-alpha.1')
+
+  // 2. Carrier endpoint remapping: session/page -> session/events on 0.4.x; unchanged on 0.3.x and 0.2.x (which support both)
+  const seenCalls = []
+  const mkCarrier = upstreamVersion => wrapHostCarrier({
+    hostId: 'h1',
+    upstreamVersion,
+    carrier: {
+      async call(endpoint, payload) {
+        seenCalls.push({ upstreamVersion, endpoint, payload })
+        return { ok: true, value: { records: [], hasMore: false } }
+      },
+      async *open() {},
+    },
+  })
+  await mkCarrier('0.4.0-alpha.1').call('session/page', { args: { request: { address: { kind: 'session', sessionId: 's1' } } } })
+  await mkCarrier('0.3.0-rc.5').call('session/page', { args: { request: { address: { kind: 'session', sessionId: 's1' } } } })
+  await mkCarrier('0.2.2-rc.5').call('session/events', { args: { request: { address: { kind: 'session', sessionId: 's1' } } } })
+  assert.equal(seenCalls[0].endpoint, 'session/events')
+  assert.equal(seenCalls[1].endpoint, 'session/page')
+  assert.equal(seenCalls[2].endpoint, 'session/events')
+
+  // 3. RuntimeInterface local session.page() transparently delegates to sessionController.events() on 0.4.0 where .page() was removed
+  const eventsCalls = []
+  const ri040 = createRuntimeInterface({
+    upstreamVersion: '0.4.0-alpha.1',
+    historyEpoch: { datasetId: 'ds-040', sequenceFormatGeneration: 4, generation: 1 },
+    sessionController: {
+      async events(req) {
+        eventsCalls.push(req)
+        return { ok: true, value: { records: [], hasMore: false } }
+      },
+      async resumeQueue(req) {
+        return { ok: true, value: { resumed: true, sessionId: req.sessionId } }
+      },
+    },
+    workspaceController: {
+      async checkResources(req) { return { ok: true, value: { unavailable: [] } } },
+      async updateEnvironment(req) { return { ok: true, value: { environment: { environmentId: req.environmentId, resources: req.resources, createdAt: 't', updatedAt: 't' } } } },
+    },
+    connection: { browserPeer: {}, admit: () => ({ peer: { principal: { kind: 'owner' } } }), requestRejection: () => undefined, authenticatedUrl: u => u },
+    typertGateway: { on() { return () => {} } },
+    webServer: { host: '127.0.0.1', port: 54323 },
+  })
+  const pageRes = await ri040.session.page({ address: { kind: 'session', sessionId: 's-mobile' } })
+  assert.equal(pageRes.ok, true)
+  assert.equal(eventsCalls.length, 1)
+  assert.equal(eventsCalls[0].address.sessionId, 's-mobile')
+  const resumeRes = await ri040.session.resumeQueue({ sessionId: 's-mobile' })
+  assert.equal(resumeRes.ok, true)
+
+  // 4. BrowserHostHub: allowlist + identity routing for session/resumeQueue, agentPresets/label, workspace/updateEnvironment, workspace/checkResources, plus workspace/follow 0.4 environments/replace/environment/environmentRemoved
+  for (const ep of ['session/resumeQueue', 'agentPresets/label', 'workspace/updateEnvironment', 'workspace/checkResources']) {
+    assert.equal(HOST_RPC_ALLOWLIST.includes(ep), true, `${ep} must be in HOST_RPC_ALLOWLIST`)
+  }
+  const bootScript = createBrowserBootstrapScript({ hosts: [{ hostId: 'local', label: 'Local' }] })
+  assert.match(bootScript, /'worktreeUi\/'/)
+  assert.match(bootScript, /'speech\/'/)
+
+  const remoteCalls = []
+  const hub = createBrowserHostHub({
+    browserVersion: '0.4.0-alpha.1',
+    selectedHost: 'local',
+    perHost: {
+      local: {
+        upstreamVersion: '0.4.0-alpha.1',
+        async call(endpoint, payload) {
+          return { ok: true, value: { host: 'local', endpoint, payload } }
+        },
+        async *open(endpoint) {
+          if (endpoint === 'workspace/follow') {
+            yield {
+              type: 'baseline',
+              value: {
+                items: [{ workspaceId: 'w-loc', defaultEnvironmentId: 'env-loc', path: '/loc', title: 'Local', sessionIds: [], createdAt: 't1', updatedAt: 't1' }],
+                environments: [{ environmentId: 'env-loc', resources: [{ kind: 'dir', path: '/loc' }], createdAt: 't1', updatedAt: 't1' }],
+                archivedSessionIds: [],
+                pinnedSessionIds: [],
+              },
+            }
+          }
+        },
+      },
+      home: {
+        upstreamVersion: '0.4.0-alpha.1',
+        async call(endpoint, payload) {
+          remoteCalls.push({ endpoint, payload })
+          if (endpoint === 'workspace/updateEnvironment') {
+            return { ok: true, value: { environment: { environmentId: payload.args.request.environmentId, resources: payload.args.request.resources, createdAt: 't1', updatedAt: 't2' } } }
+          }
+          if (endpoint === 'workspace/checkResources') {
+            return { ok: true, value: { unavailable: [] } }
+          }
+          return { ok: true, value: { echoed: payload.args } }
+        },
+        async *open(endpoint) {
+          if (endpoint === 'workspace/follow') {
+            yield {
+              type: 'baseline',
+              value: {
+                items: [{ workspaceId: 'w-home', defaultEnvironmentId: 'env-home', path: '/home', title: 'Home', sessionIds: [], createdAt: 't1', updatedAt: 't1' }],
+                environments: [{ environmentId: 'env-home', resources: [{ kind: 'dir', path: '/home' }], createdAt: 't1', updatedAt: 't1' }],
+                archivedSessionIds: [],
+                pinnedSessionIds: [],
+              },
+            }
+            yield {
+              type: 'environment',
+              environment: { environmentId: 'env-home', resources: [{ kind: 'dir', path: '/home' }, { kind: 'dir', path: '/extra' }], createdAt: 't1', updatedAt: 't2' },
+            }
+            yield {
+              type: 'replace',
+              value: {
+                items: [{ workspaceId: 'w-home', defaultEnvironmentId: 'env-home-2', path: '/home2', title: 'Home2', sessionIds: [], createdAt: 't1', updatedAt: 't3' }],
+                environments: [{ environmentId: 'env-home-2', resources: [{ kind: 'dir', path: '/home2' }], createdAt: 't3', updatedAt: 't3' }],
+                archivedSessionIds: [],
+                pinnedSessionIds: [],
+              },
+            }
+          }
+        },
+      },
+    },
+  })
+
+  // Route composite IDs to remote host 'home' and unwrap raw IDs
+  const rqRes = await hub.call('session/resumeQueue', { args: { request: { sessionId: 'sess-1__home' } } })
+  assert.equal(rqRes.ok, true)
+  assert.equal(remoteCalls.at(-1).payload.args.request.sessionId, 'sess-1')
+
+  const labelRes = await hub.call('agentPresets/label', { args: { agentId: 'sess-1__home' } })
+  assert.equal(labelRes.ok, true)
+  assert.equal(remoteCalls.at(-1).payload.args.agentId, 'sess-1')
+
+  const updEnvRes = await hub.call('workspace/updateEnvironment', {
+    args: { request: { environmentId: 'env-home__home', resources: [{ kind: 'dir', path: '/home' }] } },
+  })
+  assert.equal(updEnvRes.ok, true)
+  assert.equal(remoteCalls.at(-1).payload.args.request.environmentId, 'env-home')
+  assert.equal(updEnvRes.value.environment.environmentId, 'env-home__home')
+
+  const checkRes = await hub.call('workspace/checkResources', {
+    __hostId: 'home',
+    args: { request: { resources: [{ kind: 'dir', path: '/home' }] } },
+  })
+  assert.equal(checkRes.ok, true)
+  assert.deepEqual(checkRes.value.unavailable, [])
+
+  // Aggregate workspace/follow preserves scoped environments + handles environment & replace frames
+  const ac = new AbortController()
+  const wsFrames = []
+  for await (const frame of hub.open('workspace/follow', { args: {} }, ac.signal)) {
+    wsFrames.push(frame)
+    if (wsFrames.some(f => f.type === 'environmentRemoved') && wsFrames.some(f => f.type === 'environment' && f.environment?.environmentId === 'env-home-2__home')) {
+      ac.abort()
+      break
+    }
+  }
+  const baseline = wsFrames.find(f => f.type === 'baseline')
+  assert.ok(baseline, 'workspace/follow must emit merged baseline')
+  assert.deepEqual(baseline.value.items.map(i => i.defaultEnvironmentId).sort(), ['env-home__home', 'env-loc'])
+  assert.deepEqual(baseline.value.environments.map(e => e.environmentId).sort(), ['env-home__home', 'env-loc'])
+  assert.ok(wsFrames.some(f => f.type === 'environment' && f.environment.environmentId === 'env-home__home' && f.environment.resources.length === 2))
+  assert.ok(wsFrames.some(f => f.type === 'environmentRemoved' && f.environmentId === 'env-home__home'))
+  assert.ok(wsFrames.some(f => f.type === 'environment' && f.environment.environmentId === 'env-home-2__home'))
 })
 
 

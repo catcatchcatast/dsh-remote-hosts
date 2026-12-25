@@ -7,8 +7,11 @@ export const WEB_022_RC3_RUNTIME_VERSION = '0.2.2-rc.3'
 export const WEB_022_RC5_RUNTIME_VERSION = '0.2.2-rc.5'
 export const WEB_030_RC2_RUNTIME_VERSION = '0.3.0-rc.2'
 export const WEB_030_RC3_RUNTIME_VERSION = '0.3.0-rc.3'
+export const WEB_040_ALPHA1_RUNTIME_VERSION = '0.4.0-alpha.1'
 export const isWeb030RuntimeVersion = version => typeof version === 'string' && /^0\.3\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)
-export const isWeb022RuntimeVersion = version => version === WEB_022_RUNTIME_VERSION || version === WEB_022_RC3_RUNTIME_VERSION || version === WEB_022_RC5_RUNTIME_VERSION || isWeb030RuntimeVersion(version)
+export const isWeb040RuntimeVersion = version => typeof version === 'string' && /^0\.4\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)
+export const isWeb030PlusRuntimeVersion = version => isWeb030RuntimeVersion(version) || isWeb040RuntimeVersion(version)
+export const isWeb022RuntimeVersion = version => version === WEB_022_RUNTIME_VERSION || version === WEB_022_RC3_RUNTIME_VERSION || version === WEB_022_RC5_RUNTIME_VERSION || isWeb030PlusRuntimeVersion(version)
 export const isModernWebRuntimeVersion = version => version === WEB_021_RUNTIME_VERSION || isWeb022RuntimeVersion(version)
 export const isWebRuntimeVersion = version => version === WEB_020_RUNTIME_VERSION || isModernWebRuntimeVersion(version)
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)

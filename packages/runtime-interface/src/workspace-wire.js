@@ -1,20 +1,20 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 /** Workspace protocol and identity conversion; Hub aggregates the stable pins list. */
-import { WEB_022_RC5_RUNTIME_VERSION, isWeb030RuntimeVersion, isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
+import { WEB_022_RC5_RUNTIME_VERSION, isWeb030PlusRuntimeVersion, isWebRuntimeVersion, isModernWebRuntimeVersion } from './web-020.js'
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const invalid = message => { throw Object.assign(new Error(message), { code: 'runtime-interface/invalid-stream' }) }
 const ids = value => {
   if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || !id || id.includes('\0'))) invalid('Invalid workspace identity list')
   return value
 }
-export const WORKSPACE_METHODS = Object.freeze(['initializeDefault', 'archiveSession', 'unarchiveSession', 'pinSession', 'unpinSession', 'create', 'delete', 'follow', 'insertBefore', 'insertSessionBefore', 'rename'])
+export const WORKSPACE_METHODS = Object.freeze(['initializeDefault', 'archiveSession', 'unarchiveSession', 'pinSession', 'unpinSession', 'create', 'delete', 'follow', 'insertBefore', 'insertSessionBefore', 'rename', 'checkResources', 'updateEnvironment'])
 export const WORKSPACE_FILE_ENDPOINTS = Object.freeze(['workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/changes', 'workspaceFiles/readBytes'])
 export const OFFICE_RENDER_ENDPOINTS = Object.freeze(['officeToPdf/render', 'officeKit/render'])
 export const OFFICE_GENERATION_ENDPOINTS = Object.freeze(['officeToPdf/generation', 'officeKit/generation'])
 export const OFFICE_TO_PDF_ENDPOINTS = Object.freeze([...OFFICE_RENDER_ENDPOINTS, ...OFFICE_GENERATION_ENDPOINTS])
 export const WORKSPACE_BINARY_ENDPOINTS = Object.freeze(['workspaceFiles/readBytes', ...OFFICE_RENDER_ENDPOINTS])
 export function officeUpstreamEndpoint(endpoint, version) {
-  const useKit = version === WEB_022_RC5_RUNTIME_VERSION || isWeb030RuntimeVersion(version)
+  const useKit = version === WEB_022_RC5_RUNTIME_VERSION || isWeb030PlusRuntimeVersion(version)
   if (OFFICE_RENDER_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/render' : 'officeToPdf/render'
   if (OFFICE_GENERATION_ENDPOINTS.includes(endpoint)) return useKit ? 'officeKit/generation' : 'officeToPdf/generation'
   return endpoint
@@ -47,20 +47,22 @@ export function canonicalWorkspaceWire(endpoint, value, version) {
     if (['workspace/pinSession', 'workspace/unpinSession'].includes(endpoint)) ids(value.workspaceState === true ? value.pins : value.pinnedSessionIds)
     return canonicalValue(value, version)
   }
-  if (value.type === 'baseline') return { ...value, value: canonicalValue(value.value, version, true) }
+  if (value.type === 'baseline' || value.type === 'replace') return { ...value, value: canonicalValue(value.value, version, true) }
   if (value.type === 'pins') { ids(value.pins); return value }
   if (value.type === 'pinned') return { type: 'pins', pins: ids(value.pinnedSessionIds) }
   if (value.type === 'archived') ids(value.archivedSessionIds)
   else if (value.type === 'order') ids(value.workspaceIds)
   else if (value.type === 'upsert' && !record(value.workspace)) invalid('Invalid workspace row')
   else if (value.type === 'remove' && typeof value.workspaceId !== 'string') invalid('Invalid workspace removal')
-  else if (!['archived', 'order', 'upsert', 'remove'].includes(value.type)) invalid('Invalid workspace increment')
+  else if (value.type === 'environment' && !record(value.environment)) invalid('Invalid workspace environment row')
+  else if (value.type === 'environmentRemoved' && typeof value.environmentId !== 'string') invalid('Invalid workspace environment removal')
+  else if (!['archived', 'order', 'upsert', 'remove', 'environment', 'environmentRemoved'].includes(value.type)) invalid('Invalid workspace increment')
   return value
 }
 export function browserWorkspaceWire(value, target) {
   if (!record(value)) return value
   if (value.type === 'pins') return isWebRuntimeVersion(target) ? { type: 'pinned', pinnedSessionIds: ids(value.pins) } : undefined
-  if (value.type === 'baseline' && value.value?.workspaceState === true) return { ...value, value: browserWorkspaceWire(value.value, target) }
+  if ((value.type === 'baseline' || value.type === 'replace') && value.value?.workspaceState === true) return { ...value, value: browserWorkspaceWire(value.value, target) }
   if (value.workspaceState !== true) return value
   const { pins, workspaceState: _workspaceState, ...result } = value
   return isWebRuntimeVersion(target) ? { ...result, pinnedSessionIds: ids(pins) } : result
@@ -79,7 +81,7 @@ export function workspaceIdentityReferences(endpoint, request) {
     return [{ value: request.workspaceFileScopeId, path: 'args.workspaceFileScopeId' }]
   }
   if (!endpoint.startsWith('workspace/') || !record(request)) return []
-  return ['workspaceId', 'beforeWorkspaceId', 'sessionId', 'beforeSessionId'].flatMap(key => {
+  return ['workspaceId', 'beforeWorkspaceId', 'sessionId', 'beforeSessionId', 'environmentId'].flatMap(key => {
     const value = request[key]
     if (value !== undefined && (typeof value !== 'string' || !value)) invalid('Invalid workspace request identity')
     return value === undefined ? [] : [{ value, path: `args.request.${key}` }]
@@ -99,21 +101,32 @@ function scopeView(value, hostId, codec) {
   if (!record(value)) return value
   const result = { ...value }
   if (typeof result.workspaceId === 'string') result.workspaceId = codec.encodeCompositeId(hostId, result.workspaceId)
+  if (typeof result.defaultEnvironmentId === 'string') result.defaultEnvironmentId = codec.encodeCompositeId(hostId, result.defaultEnvironmentId)
   if (result.sessionIds !== undefined) result.sessionIds = ids(result.sessionIds).map(id => codec.encodeCompositeId(hostId, id))
   return result
+}
+function scopeEnvironment(value, hostId, codec) {
+  if (!record(value)) return value
+  return typeof value.environmentId === 'string'
+    ? { ...value, environmentId: codec.encodeCompositeId(hostId, value.environmentId) }
+    : value
 }
 export function scopeWorkspaceValue(value, hostId, codec) {
   if (!record(value)) return value
   const result = { ...value }
   if (record(result.workspace)) result.workspace = scopeView(result.workspace, hostId, codec)
+  if (record(result.environment)) result.environment = scopeEnvironment(result.environment, hostId, codec)
+  if (Array.isArray(result.environments)) result.environments = result.environments.map(item => scopeEnvironment(item, hostId, codec))
   for (const key of ['workspaceIds', 'archivedSessionIds', 'newlyArchivedSessionIds', 'pins']) if (result[key] !== undefined) result[key] = ids(result[key]).map(id => codec.encodeCompositeId(hostId, id))
   return result
 }
 export function scopeWorkspaceFrame(frame, hostId, codec) {
   if (!record(frame)) return frame
-  if (frame.type === 'baseline') return { ...frame, value: { ...scopeWorkspaceValue(frame.value, hostId, codec), items: frame.value.items.map(item => scopeView(item, hostId, codec)) } }
+  if (frame.type === 'baseline' || frame.type === 'replace') return { ...frame, value: { ...scopeWorkspaceValue(frame.value, hostId, codec), items: frame.value.items.map(item => scopeView(item, hostId, codec)) } }
   if (frame.type === 'upsert') return { ...frame, workspace: scopeView(frame.workspace, hostId, codec) }
   if (frame.type === 'remove') return { ...frame, workspaceId: codec.encodeCompositeId(hostId, frame.workspaceId) }
+  if (frame.type === 'environment') return { ...frame, environment: scopeEnvironment(frame.environment, hostId, codec) }
+  if (frame.type === 'environmentRemoved') return { ...frame, environmentId: codec.encodeCompositeId(hostId, frame.environmentId) }
   return scopeWorkspaceValue(frame, hostId, codec)
 }
 
