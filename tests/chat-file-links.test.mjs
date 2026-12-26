@@ -1,7 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseFileUri, handleChatFileLinkClick } from '../packages/remote-hosts/src/chat-file-links.js'
+import { parseFileUri, handleChatFileLinkClick, handleChatFileLinkContextMenu } from '../packages/remote-hosts/src/chat-file-links.js'
 
 test('parseFileUri decodes Windows, Chinese, percent-encoded, POSIX, localhost, UNC, and line refs', () => {
   assert.deepEqual(
@@ -96,4 +96,93 @@ test('handleChatFileLinkClick intercepts primary file: clicks inside chat contai
     preventDefault() { prevented = true },
   }, container, openFile), false)
   assert.equal(opened.length, 1)
+})
+
+test('handleChatFileLinkContextMenu opens official file context menu for file: links and ignores http/outside links', () => {
+  const opened = []
+  const contextMenus = { open(target, point) { opened.push({ target, point }) } }
+  const makeAnchor = href => ({
+    focused: false,
+    getAttribute: name => name === 'href' ? href : null,
+    focus() { this.focused = true },
+    getBoundingClientRect: () => ({ left: 120, bottom: 240 }),
+  })
+  const remoteHtml = makeAnchor('file:///home/catcatchcatast/Desktop/project/3506%E7%A0%94%E7%A9%B6/causal_hfsrr_detailed_compare.html#L10')
+  const httpAnchor = makeAnchor('https://example.com/report.html')
+  const outside = makeAnchor('file:///D:/other.html')
+  const container = { contains: node => node === remoteHtml || node === httpAnchor }
+
+  let prevented = false
+  let stopped = false
+  const ok = handleChatFileLinkContextMenu({
+    defaultPrevented: false,
+    clientX: 320,
+    clientY: 410,
+    target: { closest: sel => sel === 'a[href]' ? remoteHtml : null },
+    preventDefault() { prevented = true },
+    stopPropagation() { stopped = true },
+  }, container, {
+    sessionId: 'session-abc__ubuntu-dell',
+    resolveFilePath: p => p,
+    contextMenus,
+  })
+  assert.equal(ok, true)
+  assert.equal(prevented, true)
+  assert.equal(stopped, true)
+  assert.equal(remoteHtml.focused, true)
+  assert.deepEqual(opened, [{
+    target: {
+      kind: 'file',
+      value: {
+        sessionId: 'session-abc__ubuntu-dell',
+        path: '/home/catcatchcatast/Desktop/project/3506研究/causal_hfsrr_detailed_compare.html',
+        line: 10,
+      },
+    },
+    point: { x: 320, y: 410 },
+  }])
+
+  // Keyboard context menu (clientX/Y === 0) falls back to anchor bounding rect
+  const okKb = handleChatFileLinkContextMenu({
+    defaultPrevented: false,
+    clientX: 0,
+    clientY: 0,
+    target: { closest: () => remoteHtml },
+    preventDefault() {},
+    stopPropagation() {},
+  }, container, {
+    sessionId: 'session-abc',
+    contextMenus,
+  })
+  assert.equal(okKb, true)
+  assert.deepEqual(opened[1].point, { x: 120, y: 240 })
+
+  // HTTP link is left to official MarkdownAnchor handler
+  assert.equal(handleChatFileLinkContextMenu({
+    defaultPrevented: false,
+    clientX: 10,
+    clientY: 20,
+    target: { closest: () => httpAnchor },
+    preventDefault() {},
+    stopPropagation() {},
+  }, container, { sessionId: 'session-abc', contextMenus }), false)
+
+  // Outside container or missing contextMenus/sessionId is ignored
+  assert.equal(handleChatFileLinkContextMenu({
+    defaultPrevented: false,
+    clientX: 10,
+    clientY: 20,
+    target: { closest: () => outside },
+    preventDefault() {},
+    stopPropagation() {},
+  }, container, { sessionId: 'session-abc', contextMenus }), false)
+  assert.equal(handleChatFileLinkContextMenu({
+    defaultPrevented: false,
+    clientX: 10,
+    clientY: 20,
+    target: { closest: () => remoteHtml },
+    preventDefault() {},
+    stopPropagation() {},
+  }, container, { sessionId: '', contextMenus }), false)
+  assert.equal(opened.length, 2)
 })

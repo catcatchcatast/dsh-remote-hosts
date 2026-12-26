@@ -45,8 +45,48 @@ export function handleChatFileLinkClick(event, container, openFile) {
   return true
 }
 
-/** Route `file:` links inside official chat markdown to the Session's right-sidebar `openFile`. */
+/** Handle right-click (`contextmenu`) on `file:` anchors inside a Chat flow via official `ctx.contextMenus`. */
+export function handleChatFileLinkContextMenu(event, container, { sessionId, resolveFilePath, contextMenus } = {}) {
+  if (!event || event.defaultPrevented || typeof contextMenus?.open !== 'function') return false
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+  const anchor = event.target?.closest?.('a[href]')
+  if (!anchor || (container && typeof container.contains === 'function' && !container.contains(anchor))) return false
+  const parsed = parseFileUri(anchor.getAttribute?.('href'))
+  if (parsed === undefined) return false
+  const resolvedPath = typeof resolveFilePath === 'function' ? resolveFilePath(parsed.path) : parsed.path
+  if (typeof resolvedPath !== 'string' || resolvedPath.length === 0) return false
+  event.preventDefault?.()
+  event.stopPropagation?.()
+  anchor.focus?.({ preventScroll: true })
+  const rect = (event.clientX === 0 && event.clientY === 0 && typeof anchor.getBoundingClientRect === 'function')
+    ? anchor.getBoundingClientRect()
+    : undefined
+  const x = rect?.left ?? event.clientX ?? 0
+  const y = rect?.bottom ?? event.clientY ?? 0
+  contextMenus.open(
+    {
+      kind: 'file',
+      value: {
+        sessionId,
+        path: resolvedPath,
+        ...(parsed.line === undefined ? {} : { line: parsed.line }),
+      },
+    },
+    { x, y },
+  )
+  return true
+}
+
+/** Route `file:` links inside official chat markdown to the Session's right-sidebar `openFile` and official file context menu. */
 export function installChatFileLinks(ctx) {
+  let contextMenus
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['contextMenus'], scope => {
+      const service = typeof scope.get === 'function' ? scope.get('contextMenus') : scope.contextMenus
+      contextMenus = service
+      return () => { if (contextMenus === service) contextMenus = undefined }
+    })
+  }
   ctx.slots.inject('conversation.chat.node', () => {
     const entry = ctx.slots.entries('conversation.chat.flow').find(item => item.children?.['conversation.chat.node'])
     if (!entry?.component) return
@@ -54,13 +94,28 @@ export function installChatFileLinks(ctx) {
     function ChatFileLinks(props) {
       const anchorRef = useRef(null)
       const openFileRef = useRef(undefined)
+      const sessionIdRef = useRef(undefined)
+      const resolveFilePathRef = useRef(undefined)
       openFileRef.current = props?.openFile
+      sessionIdRef.current = props?.sessionId
+      resolveFilePathRef.current = props?.resolveFilePath
       useEffect(() => {
         const container = anchorRef.current?.closest?.('[data-chat-flow]') ?? anchorRef.current?.parentElement
         if (!container || typeof container.addEventListener !== 'function') return
         const onClick = event => { handleChatFileLinkClick(event, container, openFileRef.current) }
+        const onContextMenu = event => {
+          handleChatFileLinkContextMenu(event, container, {
+            sessionId: sessionIdRef.current,
+            resolveFilePath: resolveFilePathRef.current,
+            contextMenus,
+          })
+        }
         container.addEventListener('click', onClick)
-        return () => { container.removeEventListener('click', onClick) }
+        container.addEventListener('contextmenu', onContextMenu)
+        return () => {
+          container.removeEventListener('click', onClick)
+          container.removeEventListener('contextmenu', onContextMenu)
+        }
       }, [])
       return createElement(
         Fragment,
