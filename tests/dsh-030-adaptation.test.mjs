@@ -1143,6 +1143,115 @@ test('remote HTML open-browser proxy serves HTML + sibling .assets/ over isolate
   }
 })
 
+test('remote host session/control reconnect never resets browser $events when idle sessions drop or keys clear', async () => {
+  const mkStream = signal => {
+    const queue = []
+    let wake
+    let ended = false
+    const onAbort = () => { ended = true; wake?.(); wake = undefined }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    return {
+      push(v) { queue.push(v); wake?.(); wake = undefined },
+      end() { ended = true; wake?.(); wake = undefined },
+      async *[Symbol.asyncIterator]() {
+        try {
+          while (true) {
+            while (queue.length) yield queue.shift()
+            if (ended || signal?.aborted) return
+            await new Promise(r => { wake = r })
+          }
+        } finally {
+          signal?.removeEventListener('abort', onAbort)
+        }
+      },
+    }
+  }
+  const controls = []
+  const hub = createBrowserHostHub({
+    browserVersion: '0.3.0-rc.5',
+    selectedHost: 'local',
+    retryDelayMs: 5,
+    perHost: {
+      peer: {
+        upstreamVersion: '0.3.0-rc.5',
+        async call() { return { ok: true, value: {} } },
+        async *open(endpoint, _payload, signal) {
+          if (endpoint === '$events') {
+            yield { type: 'ready', clientId: 'peer-client', host: { home: '/peer' } }
+            if (!signal?.aborted) await new Promise(r => signal?.addEventListener('abort', r, { once: true }))
+            return
+          }
+          if (endpoint === 'session/control') {
+            const s = mkStream(signal)
+            controls.push(s)
+            yield* s
+          }
+        },
+      },
+    },
+  })
+  const ac = new AbortController()
+  try {
+    const events = hub.open('$events', { __pageId: 'p1', args: {} }, ac.signal)
+    const ctrl = hub.open('session/control', { __pageId: 'p1', args: {} }, ac.signal)
+    assert.equal((await events.next()).value.type, 'ready')
+
+    // Initial baseline has idle session s-idle and active session s-live (with userQuestions)
+    const firstCtrl = ctrl.next()
+    while (controls.length < 1) await new Promise(r => setTimeout(r, 5))
+    controls[0].push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-idle': { asOfSeq: 50, values: { title: 'Old Idle' } },
+          's-live': { asOfSeq: 10, values: { title: 'Live', userQuestions: { active: [{ id: 'q1' }] } } },
+        },
+      },
+    })
+    assert.equal((await firstCtrl).value.type, 'baseline')
+
+    // Case 1: peer drops & reconnects with s-idle evicted and s-live updated (seq 10 -> 12).
+    // Neither session/control nor $events should close!
+    const deltaP = ctrl.next()
+    controls[0].end()
+    while (controls.length < 2) await new Promise(r => setTimeout(r, 5))
+    controls[1].push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-live': { asOfSeq: 12, values: { title: 'Live Updated', userQuestions: { active: [{ id: 'q1' }] } } },
+        },
+      },
+    })
+    const delta = await deltaP
+    assert.equal(delta.done, false, 'evicted idle sessions must not close session/control')
+    assert.equal(delta.value.type, 'projection')
+    assert.equal(delta.value.sessionId, 's-live__peer')
+
+    // Case 2: peer drops & reconnects with s-live clearing userQuestions at higher seq (12 -> 15).
+    // Only session/control ends cleanly to let RemoteSnapshotStream reopen; $events MUST remain open!
+    let eventsClosed = false
+    const evWatch = events.next().then(r => { if (r.done) eventsClosed = true })
+    const closeP = ctrl.next()
+    controls[1].end()
+    while (controls.length < 3) await new Promise(r => setTimeout(r, 5))
+    controls[2].push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-live': { asOfSeq: 15, values: { title: 'Live Updated' } },
+        },
+      },
+    })
+    assert.equal((await closeP).done, true, 'cleared projection key silently closes only session/control')
+    await new Promise(r => setTimeout(r, 30))
+    assert.equal(eventsClosed, false, '$events must NOT be reset when a remote projection key clears at higher seq')
+    void evWatch
+  } finally {
+    ac.abort()
+  }
+})
+
 
 
 

@@ -1126,15 +1126,24 @@ function replacementIncrements(endpoint, previous, next, combined, batchedContro
     updates.push({ type: 'pins', pins: combined.pins })
     return updates
   }
-  // The rc1 control protocol has no projection-clear delta. In that rare case
-  // end only this browser generation; its official reader obtains a fresh baseline.
-  // Do not invent a null value or a seq to clear a projection.
+  // Reconnect baseline diffing for session/control:
+  // - Idle/evicted sessions absent from `next.projections` are normal after a
+  //   remote host reconnect; official `replaceControlBaseline` leaves them untouched.
+  // - True sequence rewind (`asOfSeq` decreased, or mutated at the same `asOfSeq`)
+  //   requires retiring `$events` so the SDK resets its per-session watermarks.
+  // - Cleared projection keys at `asOfSeq >= prior` can be reconciled cleanly by
+  //   reopening ONLY `session/control` (`RemoteSnapshotStream` calls `seed()`),
+  //   without resetting `$events` or popping "Reconnecting..." in the UI.
+  let needsControlReopen = false
   for (const [sessionId, projection] of Object.entries(previous.projections)) {
-    const values = next.projections[sessionId]?.values ?? {}
-    if (next.projections[sessionId]?.asOfSeq < projection.asOfSeq) return undefined
-    if (next.projections[sessionId]?.asOfSeq === projection.asOfSeq && Object.keys(projection.values).some(key => !isDeepStrictEqual(projection.values[key], values[key]))) return undefined
-    if (Object.keys(projection.values).some(key => !own(values, key))) return undefined
+    const nextProjection = next.projections[sessionId]
+    if (nextProjection === undefined) continue
+    const values = nextProjection.values ?? {}
+    if (nextProjection.asOfSeq < projection.asOfSeq) return { resetConnection: true }
+    if (nextProjection.asOfSeq === projection.asOfSeq && Object.keys(projection.values).some(key => own(values, key) && !isDeepStrictEqual(projection.values[key], values[key]))) return { resetConnection: true }
+    if (Object.keys(projection.values).some(key => !own(values, key))) needsControlReopen = true
   }
+  if (needsControlReopen) return { reopenControl: true }
   for (const sessionId of new Set([...Object.keys(previous.queues), ...Object.keys(next.queues)])) {
     if (batchedControl && next.projections[sessionId]?.values.inbox !== undefined) continue
     const nextQueue = next.queues[sessionId] ?? []
@@ -3045,10 +3054,11 @@ export class BrowserHostHub {
           } else if (initial) {
             const combined = endpoint === 'workspace/follow' ? mergeCurrent([...baselineByHost.values()]) : undefined
             const updates = replacementIncrements(endpoint, previous, frame.value, combined, batchedBrowserControl)
-            if (updates === undefined) {
-              // A fresh logical control stream alone keeps the SDK's old sequence
-              // watermarks. Its event generation owns the native projection reset.
-              if (payload?.__pageId) {
+            if (updates === undefined || !Array.isArray(updates)) {
+              // Only a genuine sequence rewind retires the browser `$events`
+              // generation; cleared keys reconcile by silently reopening only
+              // `session/control` so the UI never flashes "Reconnecting...".
+              if (updates?.resetConnection === true && payload?.__pageId) {
                 const page = [...this.#events.values()].find(state => state.pageId === payload.__pageId)
                 page?.queue.push({ resetConnection: true })
               }
