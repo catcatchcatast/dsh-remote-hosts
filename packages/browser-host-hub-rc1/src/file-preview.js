@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { pipeline } from 'node:stream/promises'
 import { createWorkspaceFileReader, convertPreviewVideo } from 'dsh-runtime-interface'
-import { previewOrigin } from './preview-origin.js'
+import { previewOrigin, registerBrowserRoot } from './preview-origin.js'
 import { htmlResources } from './html-resources.js'
 
 export const FILE_PREVIEW_PATH = '/api/remote-hosts/file-preview'
@@ -45,6 +45,17 @@ export function createFilePreviewHandler(connection, perHost, decodeId, getCache
         if (!host?.raw) { end(response, 503); return }
 // Public change history: docs/PUBLIC-CHANGES.md
         if (action !== undefined) {
+          if (action === 'open-browser') {
+            const entry = await cache.prepare(ref.hostId, ref.rawId, path, () => createWorkspaceFileReader(host), controller.signal)
+            const extension = entry.path.split('.').at(-1).toLowerCase()
+            if (!['html', 'htm'].includes(extension)) { end(response, 400, 'Only HTML files support browser view'); return }
+            const server = await previewOrigin(cache, perHost)
+            const { rootId, fileName } = registerBrowserRoot(cache, { hostId: ref.hostId, sessionId: ref.rawId, entryPath: entry.path })
+            const browserUrl = server.origin + '/media/' + server.token + '/browser/' + rootId + '/' + encodeURIComponent(fileName)
+            response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+            response.end(JSON.stringify({ opened: true, browserUrl }))
+            return
+          }
           if (!['open', 'reveal'].includes(action)) { end(response, 400); return }
           let target
           if (ref.hostId === 'local') {

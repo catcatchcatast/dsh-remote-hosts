@@ -24,6 +24,7 @@ import { bindAgentPresetTargets } from '../packages/runtime-interface/src/client
 import { bindHostModelCatalogs } from '../packages/runtime-interface/src/client/model-catalog.js'
 import { createBrowserBootstrapScript, createBrowserHostHub, handleBffRequest, HOST_RPC_ALLOWLIST } from '../packages/browser-host-hub-rc1/src/index.js'
 import { createFilePreviewHandler, FILE_PREVIEW_PATH } from '../packages/browser-host-hub-rc1/src/file-preview.js'
+import { FilePreviewCache } from '../packages/browser-host-hub-rc1/src/file-preview-cache.js'
 import { createStandardGateway } from '../packages/browser-host-hub-rc1/src/standard-gateway.js'
 import { createGatewayAuthStore } from '../packages/browser-host-hub-rc1/src/gateway-security.js'
 import { createDirectoryCache } from '../packages/browser-host-hub-rc1/src/directory-cache.js'
@@ -1041,6 +1042,105 @@ test('0.4.0 forward compatibility: version recognition, session/page<->events fa
   assert.ok(wsFrames.some(f => f.type === 'environment' && f.environment.environmentId === 'env-home__home' && f.environment.resources.length === 2))
   assert.ok(wsFrames.some(f => f.type === 'environmentRemoved' && f.environmentId === 'env-home__home'))
   assert.ok(wsFrames.some(f => f.type === 'environment' && f.environment.environmentId === 'env-home-2__home'))
+})
+
+test('remote HTML open-browser proxy serves HTML + sibling .assets/ over isolated loopback and blocks path traversal', async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-browser-preview-'))
+  const cache = new FilePreviewCache(tmpDir)
+  const files = new Map([
+    ['/home/u/3506研究/compare.html', Buffer.from('<html><script src="compare.assets/app.js"></script></html>')],
+    ['/home/u/3506研究/compare.assets/app.js', Buffer.from('console.log("ok")')],
+    ['/home/u/3506研究/note.txt', Buffer.from('plain text')],
+  ])
+  const remoteHost = {
+    async call(endpoint, payload) {
+      if (endpoint === 'workspaceFiles/stat') {
+        const p = payload.args.path
+        const buf = files.get(p)
+        if (!buf) return { ok: false, error: { code: 'not-found', message: 'missing' } }
+        return { ok: true, value: { absolutePath: p, bytes: buf.length, version: 'v1-' + buf.length, type: 'file' } }
+      }
+      return { ok: false, error: { code: 'not-found', message: 'unexpected' } }
+    },
+    async raw(urlPath, init) {
+      const body = JSON.parse(init.body)
+      if (urlPath === '/api/workspaceFiles/readBytes') {
+        const p = body.payload.args.path
+        const buf = files.get(p)
+        if (!buf) return new Response(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: false, error: { code: 'not-found', message: 'missing' } } }), { status: 200, headers: { 'content-type': 'application/json' } })
+        const form = new FormData()
+        form.set('metadata', JSON.stringify({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: { ok: true, value: { absolutePath: p, version: 'v1-' + buf.length, bytes: buf.length, offset: 0, data: null, eof: true } },
+          attachments: [{ path: ['data'], part: 'data', codec: 'bytes' }],
+        }))
+        form.set('data', new Blob([buf]))
+        return new Response(form, { status: 200 })
+      }
+      return new Response('unexpected', { status: 404 })
+    },
+  }
+  const handler = createFilePreviewHandler(
+    { ownerRequestRejection: () => undefined },
+    new Map([['ubuntu', remoteHost]]),
+    id => ({ hostId: 'ubuntu', rawId: id.replace(/__ubuntu$/, '') }),
+    () => cache,
+  )
+  const postJson = async body => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+      url: FILE_PREVIEW_PATH,
+      method: 'POST',
+      headers: {},
+    })
+    let status = 0, payload = ''
+    const res = {
+      headersSent: false,
+      once() {}, removeListener() {},
+      writeHead(code) { status = code; this.headersSent = true },
+      end(chunk = '') { payload += String(chunk) },
+    }
+    await handler(req, res)
+    return { status, body: payload }
+  }
+  try {
+    // Non-HTML rejected with 400
+    const badRes = await postJson({ sessionId: 's1__ubuntu', path: '/home/u/3506研究/note.txt', action: 'open-browser' })
+    assert.equal(badRes.status, 400)
+
+    // HTML returns isolated loopback browserUrl
+    const okRes = await postJson({ sessionId: 's1__ubuntu', path: '/home/u/3506研究/compare.html', action: 'open-browser' })
+    assert.equal(okRes.status, 200)
+    const parsed = JSON.parse(okRes.body)
+    assert.equal(parsed.opened, true)
+    assert.match(parsed.browserUrl, /^http:\/\/127\.0\.0\.1:\d+\/media\/[^/]+\/browser\/[a-f0-9]+\/compare\.html$/)
+
+    // Live GET main HTML
+    const htmlFetch = await fetch(parsed.browserUrl)
+    assert.equal(htmlFetch.status, 200)
+    assert.match(htmlFetch.headers.get('content-type') || '', /text\/html/)
+    assert.equal(htmlFetch.headers.get('content-security-policy'), null)
+    assert.match(await htmlFetch.text(), /compare\.assets\/app\.js/)
+
+    // Live GET sibling .assets/ JS file from remote host
+    const assetUrl = new URL('compare.assets/app.js', parsed.browserUrl).href
+    const assetFetch = await fetch(assetUrl)
+    assert.equal(assetFetch.status, 200)
+    assert.match(assetFetch.headers.get('content-type') || '', /text\/javascript/)
+    assert.equal(await assetFetch.text(), 'console.log("ok")')
+
+    // Directory traversal (%2e%2e / ..%2f) is blocked with 403 or 404
+    const travUrl = parsed.browserUrl.replace('compare.html', '..%2fsecret.txt')
+    const travFetch = await fetch(travUrl)
+    assert.equal(travFetch.status, 403)
+    const travUrl2 = parsed.browserUrl.replace('compare.html', '%2e%2e/secret.txt')
+    const travFetch2 = await fetch(travUrl2)
+    assert.ok(travFetch2.status === 403 || travFetch2.status === 404)
+  } finally {
+    try { await cache.mediaServer?.close?.() } catch {}
+    try { await cache.dispose?.() } catch {}
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
 })
 
 
