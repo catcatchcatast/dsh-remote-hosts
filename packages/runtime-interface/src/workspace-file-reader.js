@@ -1,6 +1,7 @@
 // Public change history: docs/PUBLIC-CHANGES.md
 import { Readable } from 'node:stream'
 import { openAsBlob } from 'node:fs'
+import { adaptWorkspaceFileArgs } from './workspace-wire.js'
 
 const readerCache = new WeakMap()
 
@@ -18,9 +19,11 @@ async function getSharedReader(host) {
     const rpc = ctx.get('connection').rpc
     return {
       async call(method, args, signal) {
+        const endpoint = 'workspaceFiles/' + method
+        const wireArgs = adaptWorkspaceFileArgs(endpoint, args, host.upstreamVersion)
         const result = method === 'stat'
-          ? await host.call('workspaceFiles/stat', { args }, signal)
-          : await rpc.call('/api', 'workspaceFiles/' + method, { args }, signal)
+          ? await host.call(endpoint, { args: wireArgs }, signal)
+          : await rpc.call('/api', endpoint, { args: wireArgs }, signal)
         if (!result.ok) throw Object.assign(new Error(result.error.message), result.error)
         return result.value
       },

@@ -15,8 +15,8 @@ import { createRequire } from 'node:module'
 import { adminCatalogRequest, adminCatalogResult } from './admin-catalog-wire.js'
 export { ADMIN_CATALOG_ENDPOINTS } from './admin-catalog-wire.js'
 import z from '@deepseek-ai/schemastery'
-import { WORKSPACE_METHODS, WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, canonicalWorkspaceWire, browserWorkspaceWire, assertWorkspaceCapability } from './workspace-wire.js'
-export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, officeUpstreamEndpoint, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from './workspace-wire.js'
+import { WORKSPACE_METHODS, WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, canonicalWorkspaceWire, browserWorkspaceWire, assertWorkspaceCapability, adaptWorkspaceFileArgs } from './workspace-wire.js'
+export { WORKSPACE_FILE_ENDPOINTS, OFFICE_RENDER_ENDPOINTS, OFFICE_GENERATION_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, officeUpstreamEndpoint, adaptWorkspaceFileArgs, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from './workspace-wire.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 export { createWorkspaceFileReader, cachedWorkspaceResponse } from './workspace-file-reader.js'
 export { convertPreviewVideo, convertPreviewOffice } from './preview-conversion.js'
@@ -105,7 +105,7 @@ export const HISTORY_EPOCH_HEADER = 'x-dsh-history-epoch'
 export const LEGACY_HISTORY_EPOCH = 'legacy'
 
 const SUPPORTED_RUNTIME_VERSIONS = new Set([LEGACY_RUNTIME_VERSION, CURRENT_RUNTIME_VERSION, WEB_020_RUNTIME_VERSION, WEB_021_RUNTIME_VERSION, WEB_022_RUNTIME_VERSION, WEB_022_RC3_RUNTIME_VERSION, WEB_022_RC5_RUNTIME_VERSION, WEB_030_RC2_RUNTIME_VERSION])
-const SESSION_METHODS = Object.freeze(['attachment', 'cancel', 'canOpenWorkspacePath', 'control', 'create', 'follow', 'fork', 'list', 'modelCatalog', 'page', 'events', 'prompt', 'rename', 'resumeQueue', 'search', 'selectModel', 'updateQueue', 'projections'])
+const SESSION_METHODS = Object.freeze(['attachment', 'cancel', 'canOpenWorkspacePath', 'control', 'create', 'follow', 'fork', 'list', 'modelCatalog', 'page', 'events', 'prompt', 'rename', 'resumeQueue', 'search', 'searchStream', 'selectModel', 'updateQueue', 'projections'])
 const CONNECTION_METHODS = Object.freeze(['authenticatedUrl', 'requestRejection'])
 const SUBAGENT_METHODS = Object.freeze(['remoteExportList', 'prompt', 'interruptByParent'])
 const HISTORY_ENDPOINTS = new Set(['session/page', 'session/events', 'session/follow'])
@@ -746,7 +746,12 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
     const mapped = toCanonicalRequest(endpoint, payload, hostId)
     return endpoint === 'session/follow' ? prepareSessionFollowPayload(mapped, version) : mapped
   }
-  const mapRequest = (endpoint, payload) => toUpstreamRequest(endpoint, adminCatalogRequest(endpoint, canonicalRequest(endpoint, payload), version), hostId)
+  const adaptWorkspacePayload = (endpoint, payload) => {
+    if (!WORKSPACE_FILE_ENDPOINTS.includes(endpoint) || !isRecord(payload) || !isRecord(payload.args)) return payload
+    const adapted = adaptWorkspaceFileArgs(endpoint, payload.args, version)
+    return adapted === payload.args ? payload : { ...payload, args: adapted }
+  }
+  const mapRequest = (endpoint, payload) => adaptWorkspacePayload(endpoint, toUpstreamRequest(endpoint, adminCatalogRequest(endpoint, canonicalRequest(endpoint, payload), version), hostId))
   const makeState = () => ({ hostId, version, sessionHistory: false, streams: new LegacyStreamIndex() })
   const mapResult = (endpoint, value, state) => toCanonicalResult(endpoint, upstreamToCanonicalWire(adminCatalogResult(endpoint, endpoint === 'session/control' ? canonicalControl(value) : value, version), { hostId, upstreamVersion: version, endpoint, adapter: state }), hostId)
   return Object.freeze({
@@ -786,7 +791,7 @@ export function wrapHostCarrier({ hostId, carrier, upstreamVersion = LEGACY_RUNT
       let terminalError
       let stage = 'bootstrap'
       try {
-        const request = toUpstreamRequest(endpoint, prepared, hostId)
+        const request = adaptWorkspacePayload(endpoint, toUpstreamRequest(endpoint, prepared, hostId))
         if (!isWebRuntimeVersion(version) && endpoint === 'job/follow') throw new RuntimeInterfaceError('runtime-interface/capability-unavailable', 'This host has no independent job output interface', { endpoint })
         source = !isWebRuntimeVersion(version) && endpoint === 'job/list' ? legacyJobRows(carrier, request?.args?.request, signal) : await carrier.open(endpoint, request, signal)
         if (!assistantStream) {

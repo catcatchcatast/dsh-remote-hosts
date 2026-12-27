@@ -22,7 +22,7 @@ import { attachDeviceHubBridge } from './device-hub-bridge.js'
 // Public change history: docs/PUBLIC-CHANGES.md
 import { CURRENT_RUNTIME_VERSION, LEGACY_RUNTIME_VERSION, canonicalToBrowserWire, createBrowserStreamEncoder, normalizeRuntimeVersion, upstreamToCanonicalWire, wrapHostCarrier, classifyStreamFailure, markStreamFailure, sanitizeStreamFailure, streamFailureDiagnosticCode } from 'dsh-runtime-interface'
 import { WORKSPACE_FILE_ENDPOINTS, OFFICE_TO_PDF_ENDPOINTS, WORKSPACE_BINARY_ENDPOINTS, workspaceFileBytesRequest, workspaceIdentityReferences, mapWorkspaceRequest, scopeWorkspaceValue, scopeWorkspaceFrame } from 'dsh-runtime-interface'
-import { canonicalControlFrames, isWeb022RuntimeVersion, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from 'dsh-runtime-interface'
+import { canonicalControlFrames, isWeb022RuntimeVersion, isWeb040RuntimeVersion, scopeProjection, scopeJobFrame, createJobStreamEncoder, applyControlQueue } from 'dsh-runtime-interface'
 import { decodeBrowserRequest, encodeBrowserResponse, browserStreamFailureCodecSource, browserColdRestoreReaderSource } from 'dsh-runtime-interface/browser'
 
 export { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
@@ -111,6 +111,7 @@ export const HOST_RPC_ALLOWLIST = Object.freeze([
   'job/kill',
   'session/list',
   'session/search',
+  'session/searchStream',
   'session/prompt',
   'session/cancel',
   'models/catalog',
@@ -203,7 +204,7 @@ function isDefaultSessionListPayload(payload) {
   }
   return false
 }
-const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'sessionStatus/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', 'userQuestions/watchTimeout', '$events', 'host/inventory'])
+const STREAM_ENDPOINTS = new Set(['workspaceFiles/changes', 'workspace/follow', 'session/control', 'session/follow', 'session/searchStream', 'sessionStatus/follow', 'job/list', 'job/follow', 'userQuestions/attachWait', 'userQuestions/watchTimeout', '$events', 'host/inventory'])
 const EVENT_RESULT_ENDPOINT = '$events/result'
 const DIAGNOSTIC_ENDPOINTS = new Set([
   '$events/result',
@@ -3733,6 +3734,146 @@ export class BrowserHostHub {
     }
   }
 
+  async *#aggregateSearchStream(payload, outerSignal) {
+    const entries = this.#entries()
+    if (entries.length === 0) {
+      yield { type: 'done', hasMore: false, available: false, complete: true }
+      return
+    }
+    const queue = new AsyncQueue()
+    const lifetime = new AbortController()
+    const stop = () => { lifetime.abort(outerSignal.reason); queue.close() }
+    if (outerSignal.aborted) { stop(); return }
+    outerSignal.addEventListener('abort', stop, { once: true })
+
+    const rawRequest = requestOf(payload)
+    const baseRequest = isRecord(rawRequest) ? rawRequest : {}
+    const seenList = Array.isArray(baseRequest.seen) ? baseRequest.seen : undefined
+    const seenForHost = hostId => {
+      if (!seenList) return undefined
+      const scoped = []
+      for (const value of seenList) {
+        if (typeof value !== 'string' || !value) continue
+        if (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@')) {
+          if (hostId === 'local') scoped.push(value)
+          continue
+        }
+        try {
+          const decoded = this.#codec.decodeCompositeId(value)
+          if (decoded.hostId === hostId) scoped.push(decoded.rawId)
+        } catch {}
+      }
+      return scoped
+    }
+
+    const hostTimeoutMs = Math.max(this.#aggregateHostTimeoutMs * 2, 5_000)
+    let remaining = entries.length
+    let anyHasMore = false
+    let anyAvailable = false
+    let allComplete = true
+    let progress
+    const markDone = (info = {}) => {
+      if (info.hasMore === true) anyHasMore = true
+      if (info.available === true) anyAvailable = true
+      if (info.complete === false) allComplete = false
+      if (isRecord(info.progress) && typeof info.progress.state === 'string') {
+        if (info.progress.state === 'indexing' || (!progress && info.progress.state === 'failed')) {
+          progress = info.progress
+        }
+      }
+      if (--remaining === 0) queue.close()
+    }
+
+    const running = entries.map(async entry => {
+      const hostId = entry.hostId
+      const hostController = new AbortController()
+      const onOuterAbort = () => hostController.abort(lifetime.signal.reason)
+      lifetime.signal.addEventListener('abort', onOuterAbort, { once: true })
+      const timer = setTimeout(() => hostController.abort(new Error('searchStream host timeout')), hostTimeoutMs)
+      timer.unref?.()
+      let hostDone = { hasMore: false, available: false, complete: true }
+      try {
+        const hostSeen = seenForHost(hostId)
+        const hostRequest = { ...baseRequest, ...(hostSeen !== undefined ? { seen: hostSeen } : {}) }
+        const hostPayload = { args: { request: hostRequest } }
+        const upstreamVersion = entry.carrier.upstreamVersion
+        if (upstreamVersion === undefined || isWeb040RuntimeVersion(upstreamVersion)) {
+          const source = await entry.carrier.open('session/searchStream', hostPayload, hostController.signal, { diagnosticOwner: 'consumer' })
+          for await (const raw of source) {
+            if (hostController.signal.aborted) break
+            if (raw?.type === 'matches' && Array.isArray(raw.items)) {
+              const items = raw.items.map(item => isRecord(item) && typeof item.sessionId === 'string'
+                ? { ...item, sessionId: this.#codec.encodeCompositeId(hostId, item.sessionId) }
+                : item)
+              if (items.length > 0) queue.push({ type: 'matches', items })
+              hostDone.available = true
+            } else if (raw?.type === 'done') {
+              hostDone = {
+                hasMore: raw.hasMore === true,
+                available: raw.available === true || hostDone.available,
+                complete: raw.complete !== false,
+                ...(isRecord(raw.progress) ? { progress: raw.progress } : {}),
+              }
+            }
+          }
+        } else if (typeof baseRequest.query === 'string' && baseRequest.query.trim()) {
+          const legacyReq = {
+            args: {
+              request: {
+                query: baseRequest.query,
+                ...(baseRequest.archived !== undefined ? { archived: baseRequest.archived } : {}),
+              },
+            },
+          }
+          const res = resultOfCarrier(await entry.carrier.call('session/search', legacyReq, hostController.signal))
+          if (res.ok === true && Array.isArray(res.value?.items)) {
+            hostDone.available = true
+            const seenSet = new Set(hostSeen ?? [])
+            const items = res.value.items
+              .filter(item => isRecord(item) && typeof item.sessionId === 'string' && !seenSet.has(item.sessionId))
+              .map(item => ({
+                sessionId: this.#codec.encodeCompositeId(hostId, item.sessionId),
+                ...(typeof item.title === 'string' ? { title: item.title } : {}),
+                field: typeof item.field === 'string' ? item.field : 'prompt',
+                snippet: typeof item.snippet === 'string' ? item.snippet : (typeof item.title === 'string' ? item.title : ''),
+                highlights: Array.isArray(item.highlights) ? item.highlights : [],
+              }))
+            if (items.length > 0) queue.push({ type: 'matches', items })
+            if (res.value.hasMore === true) hostDone.hasMore = true
+          }
+        }
+      } catch {
+        // Offline or unsupported peer should not block search results from healthy hosts.
+      } finally {
+        clearTimeout(timer)
+        lifetime.signal.removeEventListener('abort', onOuterAbort)
+        markDone(hostDone)
+      }
+    })
+
+    try {
+      while (!outerSignal.aborted) {
+        const item = await queue.next(outerSignal)
+        if (outerSignal.aborted || item?.done) break
+        yield item.value
+      }
+      if (!outerSignal.aborted) {
+        yield {
+          type: 'done',
+          hasMore: anyHasMore,
+          available: anyAvailable,
+          complete: allComplete,
+          ...(progress ? { progress } : {}),
+        }
+      }
+    } finally {
+      outerSignal.removeEventListener('abort', stop)
+      lifetime.abort()
+      queue.close()
+      await Promise.allSettled(running)
+    }
+  }
+
   #validateOpenPayload(endpoint, payload) {
     if (endpoint === '$events' || endpoint === 'workspace/follow' || endpoint === 'session/control' || endpoint === 'session/follow') {
       if (!isRecord(payload) || !isRecord(payload.args)) throw new TypeError(`invalid ${endpoint} payload`)
@@ -3771,6 +3912,7 @@ export class BrowserHostHub {
     if (endpoint === 'workspace/follow') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapWorkspaceFrame(frame, hostId, this.#codec), () => ({ items: [], archivedSessionIds: [], pins: [], workspaceState: true }), mergeWorkspaceBaselines)
     if (endpoint === 'session/control') return this.#aggregateBaselineStream(endpoint, payload, streamSignal, (frame, hostId) => mapControlFrame(frame, hostId, this.#codec), () => ({ queues: {}, jobs: {}, projections: {} }), mergeControlBaselines)
     if (endpoint === 'sessionStatus/follow') return this.#aggregateSessionStatusStream(payload, streamSignal)
+    if (endpoint === 'session/searchStream') return this.#aggregateSearchStream(payload, streamSignal)
     if (endpoint === 'job/list' || endpoint === 'job/follow') {
       const hostId = this.#selectHost(endpoint, payload)
       return this.#singleHostStream(endpoint, payload, streamSignal, hostId, (frame, id) => scopeJobFrame(frame, id, this.#codec))

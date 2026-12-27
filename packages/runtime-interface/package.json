@@ -1,6 +1,6 @@
 {
   "name": "dsh-runtime-interface",
-  "version": "0.1.0-rc.7",
+  "version": "0.1.0-rc.8",
   "description": "Canonical official-runtime boundary for DSH rc1 compatibility packages",
   "type": "module",
   "main": "./src/index.js",

@@ -15,6 +15,8 @@ import {
   resolveInstalledRuntimeConfig,
   createRuntimeInterface,
   officeUpstreamEndpoint,
+  adaptWorkspaceFileArgs,
+  workspaceIdentityReferences,
   wrapHostCarrier,
   inject as runtimeInterfaceInject,
   apply as applyRuntimeInterface,
@@ -1250,6 +1252,113 @@ test('remote host session/control reconnect never resets browser $events when id
   } finally {
     ac.abort()
   }
+})
+
+test('0.4.0-rc.1 searchStream multi-host aggregation + workspaceFiles/search and location<->path cross-version adaptation', async () => {
+  // 1. workspaceIdentityReferences accepts both 0.3.x path and 0.4.0-rc.1 location, including workspaceFiles/search
+  assert.deepEqual(
+    workspaceIdentityReferences('workspaceFiles/search', { workspaceFileScopeId: 's1__home', location: { path: '/repo' }, request: { query: 'foo' } }),
+    [{ value: 's1__home', path: 'args.workspaceFileScopeId' }],
+  )
+  assert.deepEqual(
+    workspaceIdentityReferences('workspaceFiles/list', { workspaceFileScopeId: 's1', location: { path: '/repo' } }),
+    [{ value: 's1', path: 'args.workspaceFileScopeId' }],
+  )
+  assert.deepEqual(
+    workspaceIdentityReferences('workspaceFiles/list', { workspaceFileScopeId: 's1', path: '/repo' }),
+    [{ value: 's1', path: 'args.workspaceFileScopeId' }],
+  )
+
+  // 2. adaptWorkspaceFileArgs translates path <-> location according to upstreamVersion
+  assert.deepEqual(
+    adaptWorkspaceFileArgs('workspaceFiles/stat', { workspaceFileScopeId: 's1', path: '/a/b.txt' }, '0.4.0-rc.1'),
+    { workspaceFileScopeId: 's1', location: { path: '/a/b.txt' } },
+  )
+  assert.deepEqual(
+    adaptWorkspaceFileArgs('workspaceFiles/list', { workspaceFileScopeId: 's1', location: { path: '/a' } }, '0.3.0-rc.5'),
+    { workspaceFileScopeId: 's1', path: '/a' },
+  )
+  assert.deepEqual(
+    adaptWorkspaceFileArgs('workspaceFiles/search', { workspaceFileScopeId: 's1', location: { path: '/a' }, request: { query: 'hi' } }, '0.4.0-rc.1'),
+    { workspaceFileScopeId: 's1', location: { path: '/a' }, request: { query: 'hi' } },
+  )
+
+  // 3. BrowserHostHub: session/searchStream aggregates 0.4.0-rc.1 stream host + 0.3.0-rc.5 legacy search host + scopes seen[]
+  assert.equal(HOST_RPC_ALLOWLIST.includes('session/searchStream'), true)
+  assert.equal(HOST_RPC_ALLOWLIST.includes('workspaceFiles/search'), true)
+
+  const received = { local: [], home: [] }
+  const hub = createBrowserHostHub({
+    browserVersion: '0.4.0-rc.1',
+    selectedHost: 'local',
+    perHost: {
+      local: {
+        upstreamVersion: '0.4.0-rc.1',
+        async call(endpoint, payload) {
+          received.local.push({ endpoint, payload })
+          if (endpoint === 'workspaceFiles/search') {
+            return { ok: true, value: { matches: [{ path: 'src/app.js', type: 'file' }], truncated: false } }
+          }
+          return { ok: true, value: {} }
+        },
+        async *open(endpoint, payload) {
+          received.local.push({ endpoint, payload })
+          if (endpoint === 'session/searchStream') {
+            yield {
+              type: 'matches',
+              items: [{ sessionId: 's-loc-2', title: 'Local Hit', field: 'prompt', snippet: 'hello local', highlights: [{ start: 0, end: 5 }] }],
+            }
+            yield { type: 'done', hasMore: true, available: true, complete: true }
+          }
+        },
+      },
+      home: {
+        upstreamVersion: '0.3.0-rc.5',
+        async call(endpoint, payload) {
+          received.home.push({ endpoint, payload })
+          if (endpoint === 'session/search') {
+            return { ok: true, value: { items: [{ sessionId: 's-home-1', title: 'Home Hit', snippet: 'hello home' }], hasMore: false } }
+          }
+          if (endpoint === 'workspaceFiles/list') {
+            return { ok: true, value: { path: '', entries: [{ name: 'README.md', type: 'file' }] } }
+          }
+          return { ok: true, value: {} }
+        },
+        async *open() {},
+      },
+    },
+  })
+
+  // 0.4.0-rc.1 browser calling workspaceFiles/list with `location` against 0.3.0-rc.5 `home` auto-converts to `path`
+  const listHome = await hub.call('workspaceFiles/list', {
+    args: { workspaceFileScopeId: 's-home-1__home', location: { path: '/repo' } },
+  })
+  assert.equal(listHome.ok, true)
+  assert.equal(received.home[0].payload.args.path, '/repo')
+  assert.equal(received.home[0].payload.args.location, undefined)
+
+  // 0.4.0-rc.1 browser calling workspaceFiles/search against 0.4.0-rc.1 `local` keeps `location`
+  const searchFiles = await hub.call('workspaceFiles/search', {
+    args: { workspaceFileScopeId: 's-loc-2', location: { path: '/local-repo' }, request: { query: 'app' } },
+  })
+  assert.equal(searchFiles.ok, true)
+  assert.equal(searchFiles.value.matches[0].path, 'src/app.js')
+
+  // Multi-host session/searchStream across 0.4.0-rc.1 + 0.3.0-rc.5 with seen[] filtering
+  const frames = []
+  for await (const frame of hub.open('session/searchStream', {
+    args: { request: { query: 'hello', seen: ['s-loc-1', 's-home-seen__home'] } },
+  }, new AbortController().signal)) {
+    frames.push(frame)
+  }
+  const allIds = frames.filter(f => f.type === 'matches').flatMap(f => f.items.map(i => i.sessionId)).sort()
+  assert.deepEqual(allIds, ['s-home-1__home', 's-loc-2'])
+  assert.deepEqual(received.local.find(r => r.endpoint === 'session/searchStream').payload.args.request.seen, ['s-loc-1'])
+  const doneFrame = frames.at(-1)
+  assert.equal(doneFrame.type, 'done')
+  assert.equal(doneFrame.hasMore, true)
+  assert.equal(doneFrame.available, true)
+  assert.equal(doneFrame.complete, true)
 })
 
 
