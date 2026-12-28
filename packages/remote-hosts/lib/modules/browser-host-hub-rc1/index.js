@@ -37,8 +37,8 @@ const DEFAULT_RETRY_DELAY_MS = 25
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000
 const DEFAULT_INITIAL_BASELINE_TIMEOUT_MS = 100
 const DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
-const DEFAULT_CONTROL_COALESCE_MS = 350
-const DEFAULT_ACTIVITY_COALESCE_MS = 1_500
+const DEFAULT_CONTROL_COALESCE_MS = 1_000
+const DEFAULT_ACTIVITY_COALESCE_MS = 2_500
 const MAX_ACTIVITY_TRACKED_SESSIONS = 4096
 const COALESCIBLE_CONTROL_PROJECTION_KEYS = new Set([
   'sessionStats',
@@ -2959,9 +2959,31 @@ export class BrowserHostHub {
     const coalesceControl = endpoint === 'session/control' && this.#controlCoalesceMs > 0
     const batchedBrowserControl = isWeb022RuntimeVersion(this.#browserVersion)
     const pendingControl = new Map()
+    const emittedControlValues = new Map()
     let controlFlushTimer
     const clearControlTimer = () => {
       if (controlFlushTimer !== undefined) { clearTimeout(controlFlushTimer); controlFlushTimer = undefined }
+    }
+    const recordEmittedControl = (hostId, sid, key, val) => {
+      if (emittedControlValues.size >= MAX_ACTIVITY_TRACKED_SESSIONS && !emittedControlValues.has(sid)) emittedControlValues.clear()
+      let record = emittedControlValues.get(sid)
+      if (record === undefined) {
+        record = { hostId, values: new Map() }
+        emittedControlValues.set(sid, record)
+      } else {
+        record.hostId = hostId
+      }
+      record.values.set(key, val)
+    }
+    const seedEmittedControlFromBaseline = (hostId, value) => {
+      for (const [sid, record] of emittedControlValues) {
+        if (record.hostId === hostId) emittedControlValues.delete(sid)
+      }
+      if (!isRecord(value?.projections)) return
+      for (const [sid, proj] of Object.entries(value.projections)) {
+        if (!isRecord(proj?.values)) continue
+        for (const [key, val] of Object.entries(proj.values)) recordEmittedControl(hostId, sid, key, val)
+      }
     }
     const armControlFlush = () => {
       if (controlFlushTimer !== undefined || outerSignal.aborted) return
@@ -2972,6 +2994,7 @@ export class BrowserHostHub {
       controlFlushTimer.unref?.()
     }
     const materializeControlEntry = (sessionId, entry) => {
+      for (const [key, val] of entry.changes) recordEmittedControl(entry.hostId, sessionId, key, val)
       if (batchedBrowserControl) {
         const changes = [...entry.changes.entries()].map(([key, val]) => ({ key, val }))
         if (changes.length === 0) return []
@@ -2993,6 +3016,9 @@ export class BrowserHostHub {
       return materializeControlEntry(sessionId, entry)
     }
     const dropControlHost = hostId => {
+      for (const [sid, record] of emittedControlValues) {
+        if (record.hostId === hostId) emittedControlValues.delete(sid)
+      }
       if (pendingControl.size === 0) return
       for (const [sid, entry] of pendingControl) {
         if (entry.hostId === hostId) pendingControl.delete(sid)
@@ -3001,20 +3027,35 @@ export class BrowserHostHub {
     }
     const enqueueCoalescedControl = (hostId, frame) => {
       const sid = frame.sessionId
+      const list = Array.isArray(frame.changes) ? frame.changes : [{ key: frame.key, val: frame.value }]
+      const emitted = emittedControlValues.get(sid)?.values
       let entry = pendingControl.get(sid)
-      if (entry === undefined) {
-        entry = { hostId, seq: Number.isSafeInteger(frame.seq) ? frame.seq : 0, changes: new Map() }
-        pendingControl.set(sid, entry)
-      } else {
-        entry.hostId = hostId
-        if (Number.isSafeInteger(frame.seq) && frame.seq > entry.seq) entry.seq = frame.seq
+      let mutated = false
+      for (const change of list) {
+        const hasEmitted = emitted !== undefined && emitted.has(change.key)
+        const matchesEmitted = hasEmitted && isDeepStrictEqual(emitted.get(change.key), change.val)
+        if (matchesEmitted) {
+          if (entry !== undefined && entry.changes.has(change.key)) {
+            entry.changes.delete(change.key)
+            if (entry.changes.size === 0) {
+              pendingControl.delete(sid)
+              entry = undefined
+            }
+          }
+          continue
+        }
+        if (entry === undefined) {
+          entry = { hostId, seq: Number.isSafeInteger(frame.seq) ? frame.seq : 0, changes: new Map() }
+          pendingControl.set(sid, entry)
+        } else {
+          entry.hostId = hostId
+          if (Number.isSafeInteger(frame.seq) && frame.seq > entry.seq) entry.seq = frame.seq
+        }
+        entry.changes.set(change.key, change.val)
+        mutated = true
       }
-      if (Array.isArray(frame.changes)) {
-        for (const change of frame.changes) entry.changes.set(change.key, change.val)
-      } else {
-        entry.changes.set(frame.key, frame.value)
-      }
-      armControlFlush()
+      if (pendingControl.size === 0) clearControlTimer()
+      else if (mutated) armControlFlush()
     }
     try {
       while (!outerSignal.aborted) {
@@ -3049,7 +3090,10 @@ export class BrowserHostHub {
         if (endpoint === 'workspace/follow') this.#recordWorkspaceFrame(packet.hostId, frame)
         if (endpoint === 'session/control') this.#recordControlFrame(packet.hostId, frame)
         if (frame?.type === 'baseline' || (endpoint === 'workspace/follow' && frame?.type === 'replace')) {
-          if (coalesceControl) dropControlHost(packet.hostId)
+          if (coalesceControl) {
+            dropControlHost(packet.hostId)
+            seedEmittedControlFromBaseline(packet.hostId, frame.value)
+          }
           const previous = baselineByHost.get(packet.hostId) ?? emptyValue()
           baselineByHost.set(packet.hostId, cloneMutableBaseline(endpoint, frame.value))
           baselineHosts.add(packet.hostId)
@@ -3090,6 +3134,13 @@ export class BrowserHostHub {
             } else {
               if (coalesceControl && typeof frame?.sessionId === 'string') {
                 for (const flushed of drainControlSession(frame.sessionId)) yield flushed
+                if (frame.type === 'projection') {
+                  if (Array.isArray(frame.changes)) {
+                    for (const change of frame.changes) recordEmittedControl(packet.hostId, frame.sessionId, change.key, change.val)
+                  } else if (typeof frame.key === 'string') {
+                    recordEmittedControl(packet.hostId, frame.sessionId, frame.key, frame.value)
+                  }
+                }
               }
               const encoded = this.#encodeBrowser(frame)
               if (encoded !== undefined) yield encoded
@@ -3255,8 +3306,24 @@ export class BrowserHostHub {
     const coalesceActivity = this.#activityCoalesceMs > 0
     const lastActivitySentAt = new Map()
     const pendingActivity = new Map()
+    const lastEmittedStatus = new Map()
+    const lastEmittedAdded = new Map()
+    const lastEmittedActivityKey = new Map()
     let activityFlushTimer
     let activityFlushDueAt = Infinity
+    const serializeEventKey = value => {
+      try { return JSON.stringify(value) } catch { return undefined }
+    }
+    const setBoundedDedupe = (map, sid, hostId, key) => {
+      if (key === undefined) return
+      if (map.size >= MAX_ACTIVITY_TRACKED_SESSIONS && !map.has(sid)) map.clear()
+      map.set(sid, { hostId, key })
+    }
+    const clearHostDedupe = hostId => {
+      for (const map of [lastEmittedStatus, lastEmittedAdded, lastEmittedActivityKey]) {
+        for (const [sid, entry] of map) if (entry.hostId === hostId) map.delete(sid)
+      }
+    }
     const clearActivityTimer = () => {
       if (activityFlushTimer !== undefined) { clearTimeout(activityFlushTimer); activityFlushTimer = undefined }
       activityFlushDueAt = Infinity
@@ -3278,9 +3345,10 @@ export class BrowserHostHub {
       }, delay)
       activityFlushTimer.unref?.()
     }
-    const recordActivitySent = (sid, ts) => {
+    const recordActivitySent = (sid, ts, hostId, key) => {
       if (lastActivitySentAt.size >= MAX_ACTIVITY_TRACKED_SESSIONS) lastActivitySentAt.clear()
       lastActivitySentAt.set(sid, ts)
+      if (key !== undefined) setBoundedDedupe(lastEmittedActivityKey, sid, hostId, key)
     }
     try {
       while (!outerSignal.aborted) {
@@ -3294,7 +3362,8 @@ export class BrowserHostHub {
             for (const [sid, entry] of [...pendingActivity.entries()]) {
               if (entry.dueAt <= now) {
                 pendingActivity.delete(sid)
-                recordActivitySent(sid, now)
+                if (entry.key !== undefined && lastEmittedActivityKey.get(sid)?.key === entry.key) continue
+                recordActivitySent(sid, now, entry.hostId, entry.key)
                 yield entry.frame
               }
             }
@@ -3310,6 +3379,7 @@ export class BrowserHostHub {
         }
         if (packet?.frame === undefined) continue
         if (packet.frame.type === 'ready') {
+          if (packet.hostId !== undefined) clearHostDedupe(packet.hostId)
           const hostHome = packet.frame.host.home
           if (!ready) {
             ready = true
@@ -3321,31 +3391,53 @@ export class BrowserHostHub {
           ready = true
           yield { type: 'ready', clientId, host: { home: this.#home() } }
         }
-        if (coalesceActivity && packet.frame.type === 'emit' && typeof packet.frame.args?.[0] === 'string') {
-          const sid = packet.frame.args[0]
-          if (packet.frame.event === 'api-session/activity') {
-            const now = Date.now()
-            const last = lastActivitySentAt.get(sid)
-            if (last === undefined || now - last >= this.#activityCoalesceMs) {
+        if (packet.frame.type === 'emit' && Array.isArray(packet.frame.args)) {
+          if (packet.frame.event === 'api-session/added' && typeof packet.frame.args[0]?.sessionId === 'string') {
+            const sid = packet.frame.args[0].sessionId
+            const key = serializeEventKey(packet.frame.args[0])
+            if (key !== undefined && lastEmittedAdded.get(sid)?.key === key) continue
+            setBoundedDedupe(lastEmittedAdded, sid, packet.hostId, key)
+          } else if (typeof packet.frame.args[0] === 'string') {
+            const sid = packet.frame.args[0]
+            if (packet.frame.event === 'api-session/removed') {
               pendingActivity.delete(sid)
-              recordActivitySent(sid, now)
-              yield packet.frame
-            } else {
-              const prev = pendingActivity.get(sid)
-              const dueAt = prev ? prev.dueAt : last + this.#activityCoalesceMs
-              pendingActivity.set(sid, { frame: packet.frame, dueAt })
-              if (activityFlushTimer === undefined || dueAt < activityFlushDueAt) scheduleActivityFlush()
+              lastActivitySentAt.delete(sid)
+              lastEmittedActivityKey.delete(sid)
+              lastEmittedStatus.delete(sid)
+              lastEmittedAdded.delete(sid)
+            } else if (packet.frame.event === 'api-session/status') {
+              const key = serializeEventKey(packet.frame.args.slice(1))
+              if (key !== undefined && lastEmittedStatus.get(sid)?.key === key) continue
+              setBoundedDedupe(lastEmittedStatus, sid, packet.hostId, key)
+              lastEmittedAdded.delete(sid)
+              if (coalesceActivity && pendingActivity.has(sid)) {
+                const pending = pendingActivity.get(sid)
+                pendingActivity.delete(sid)
+                if (pending.key === undefined || lastEmittedActivityKey.get(sid)?.key !== pending.key) {
+                  recordActivitySent(sid, Date.now(), pending.hostId, pending.key)
+                  yield pending.frame
+                }
+              }
+            } else if (packet.frame.event === 'api-session/activity') {
+              const key = serializeEventKey(packet.frame.args.slice(1))
+              if (key !== undefined && !pendingActivity.has(sid) && lastEmittedActivityKey.get(sid)?.key === key) continue
+              if (coalesceActivity) {
+                const now = Date.now()
+                const last = lastActivitySentAt.get(sid)
+                if (last === undefined || now - last >= this.#activityCoalesceMs) {
+                  pendingActivity.delete(sid)
+                  recordActivitySent(sid, now, packet.hostId, key)
+                  yield packet.frame
+                } else {
+                  const prev = pendingActivity.get(sid)
+                  const dueAt = prev ? prev.dueAt : last + this.#activityCoalesceMs
+                  pendingActivity.set(sid, { hostId: packet.hostId, frame: packet.frame, dueAt, key })
+                  if (activityFlushTimer === undefined || dueAt < activityFlushDueAt) scheduleActivityFlush()
+                }
+                continue
+              }
+              setBoundedDedupe(lastEmittedActivityKey, sid, packet.hostId, key)
             }
-            continue
-          }
-          if (packet.frame.event === 'api-session/removed') {
-            pendingActivity.delete(sid)
-            lastActivitySentAt.delete(sid)
-          } else if (packet.frame.event === 'api-session/status' && pendingActivity.has(sid)) {
-            const pending = pendingActivity.get(sid)
-            pendingActivity.delete(sid)
-            recordActivitySent(sid, Date.now())
-            yield pending.frame
           }
         }
         yield packet.frame
@@ -3357,6 +3449,9 @@ export class BrowserHostHub {
       clearActivityTimer()
       pendingActivity.clear()
       lastActivitySentAt.clear()
+      lastEmittedStatus.clear()
+      lastEmittedAdded.clear()
+      lastEmittedActivityKey.clear()
       this.#recordAggregateTerminal('$events', outerSignal, terminalError, ready ? 'live' : 'bootstrap', completed, startedAt)
       outerSignal.removeEventListener('abort', stop)
       lifetime.abort()

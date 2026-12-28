@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-hosts",
-  "version": "0.2.0-rc.14",
+  "version": "0.2.0-rc.15",
   "description": "Remote hosts and mobile synchronization with native workspace UI",
   "type": "module",
   "main": "./src/index.js",

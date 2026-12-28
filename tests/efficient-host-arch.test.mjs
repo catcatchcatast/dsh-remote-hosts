@@ -749,6 +749,93 @@ test('LOAD156: $events api-session/activity uses 0ms leading + trailing coalesce
   await it.return()
 })
 
+test('LOAD156b: session/control drops unchanged coalescible projections and $events deduplicates identical status/activity/added frames', async () => {
+  const controlFrames = []
+  let controlWake
+  const pushControl = frame => { controlFrames.push(frame); controlWake?.(); controlWake = undefined }
+  const eventFrames = []
+  let eventWake
+  const pushEvent = frame => { eventFrames.push(frame); eventWake?.(); eventWake = undefined }
+
+  const carrier = {
+    upstreamVersion: '0.4.0-rc.1',
+    runtimeInterfaceCarrier: true,
+    async call(ep) {
+      if (ep === 'session/list') return { ok: true, value: { items: [] } }
+      return { ok: true, value: {} }
+    },
+    async *open(endpoint, _payload, signal) {
+      if (endpoint === 'session/control') {
+        yield { type: 'baseline', value: { queues: {}, jobs: {}, projections: { s1: { asOfSeq: 1, values: { tokenUsage: { tokens: 100 } } } } } }
+        while (!signal.aborted) {
+          if (controlFrames.length === 0) {
+            await new Promise(resolve => { controlWake = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+            if (signal.aborted) break
+          }
+          while (controlFrames.length > 0) yield controlFrames.shift()
+        }
+        return
+      }
+      if (endpoint === '$events') {
+        yield { type: 'ready', clientId: 'c1', host: { home: '/home/test' } }
+        while (!signal.aborted) {
+          if (eventFrames.length === 0) {
+            await new Promise(resolve => { eventWake = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+            if (signal.aborted) break
+          }
+          while (eventFrames.length > 0) yield eventFrames.shift()
+        }
+      }
+    },
+  }
+
+  const hub = new BrowserHostHub({
+    perHost: new Map([['local', carrier]]),
+    browserVersion: '0.4.0-rc.1',
+    controlCoalesceMs: 60,
+    activityCoalesceMs: 60,
+  })
+  const life = new AbortController()
+
+  // 1. Control value-change dedup: identical tokenUsage must NOT emit; changed value MUST emit
+  const ctrlIt = hub.openStream('session/control', { args: {} }, life.signal)[Symbol.asyncIterator]()
+  assert.equal((await ctrlIt.next()).value.type, 'baseline')
+  pushControl({ type: 'projection', sessionId: 's1', seq: 2, changes: [{ key: 'tokenUsage', val: { tokens: 100 } }] })
+  await new Promise(r => setTimeout(r, 90))
+  pushControl({ type: 'projection', sessionId: 's1', seq: 3, changes: [{ key: 'tokenUsage', val: { tokens: 200 } }] })
+  const changed = (await ctrlIt.next()).value
+  assert.equal(changed.seq, 3)
+  assert.deepEqual(changed.changes, [{ key: 'tokenUsage', val: { tokens: 200 } }])
+
+  // 2. $events dedup: duplicate status, activity, and added frames are suppressed while real transitions pass
+  const evIt = hub.openStream('$events', { args: {} }, life.signal)[Symbol.asyncIterator]()
+  assert.equal((await evIt.next()).value.type, 'ready')
+
+  pushEvent({ type: 'emit', event: 'api-session/status', args: ['s1', true] })
+  pushEvent({ type: 'emit', event: 'api-session/status', args: ['s1', true] })
+  pushEvent({ type: 'emit', event: 'api-session/status', args: ['s1', false] })
+  assert.deepEqual((await evIt.next()).value, { type: 'emit', event: 'api-session/status', args: ['s1', true] })
+  assert.deepEqual((await evIt.next()).value, { type: 'emit', event: 'api-session/status', args: ['s1', false] })
+
+  pushEvent({ type: 'emit', event: 'api-session/activity', args: ['s1', 5000] })
+  pushEvent({ type: 'emit', event: 'api-session/activity', args: ['s1', 5000] })
+  pushEvent({ type: 'emit', event: 'api-session/activity', args: ['s1', 5001] })
+  assert.deepEqual((await evIt.next()).value, { type: 'emit', event: 'api-session/activity', args: ['s1', 5000] })
+  assert.deepEqual((await evIt.next()).value, { type: 'emit', event: 'api-session/activity', args: ['s1', 5001] })
+
+  const item = { sessionId: 's2', title: 'Hello', running: false }
+  pushEvent({ type: 'emit', event: 'api-session/added', args: [item] })
+  pushEvent({ type: 'emit', event: 'api-session/added', args: [{ ...item }] })
+  pushEvent({ type: 'emit', event: 'api-session/added', args: [{ ...item, title: 'Updated' }] })
+  const a1 = (await evIt.next()).value
+  const a2 = (await evIt.next()).value
+  assert.equal(a1.args[0].title, 'Hello')
+  assert.equal(a2.args[0].title, 'Updated')
+
+  life.abort()
+  await Promise.all([ctrlIt.return(), evIt.return()])
+})
+
 test('LOAD157m: lazyCarrier releases probe leadership on 401 auth-refused and non-transport errors (no waitReady self-deadlock)', async () => {
   const life = new AbortController()
   let connectAttempt = 0
