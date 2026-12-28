@@ -32,22 +32,12 @@ function positiveInt(value, fallback, min = 0) {
   return Number.isFinite(value) && value >= min ? Math.floor(value) : fallback
 }
 
-export function sharedFollowedSessions(ctx) {
-  const anchor = ctx?.root ?? ctx
-  if (!anchor || typeof anchor !== 'object') return new Map()
-  if (!(anchor[FOLLOWED_LOCAL_SESSIONS_KEY] instanceof Map)) {
-    anchor[FOLLOWED_LOCAL_SESSIONS_KEY] = new Map()
-  }
-  return anchor[FOLLOWED_LOCAL_SESSIONS_KEY]
+export function sharedFollowedSessions() {
+  return new Map()
 }
 
-export function sharedFollowListeners(ctx) {
-  const anchor = ctx?.root ?? ctx
-  if (!anchor || typeof anchor !== 'object') return new Set()
-  if (!(anchor[FOLLOWED_LOCAL_SESSION_LISTENERS_KEY] instanceof Set)) {
-    anchor[FOLLOWED_LOCAL_SESSION_LISTENERS_KEY] = new Set()
-  }
-  return anchor[FOLLOWED_LOCAL_SESSION_LISTENERS_KEY]
+export function sharedFollowListeners() {
+  return new Set()
 }
 
 export function createSessionMemoryGuard(ctx, config = {}) {
@@ -65,10 +55,14 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     ? config.log
     : line => { try { ctx?.logger?.info?.(`[${name}] ${line}`) } catch {} }
 
-  const followedSessions = config?.followedSessions instanceof Map
-    ? config.followedSessions
-    : sharedFollowedSessions(ctx)
-  const followListeners = sharedFollowListeners(ctx)
+  const followedSessions = config?.followedLocalSessions instanceof Map
+    ? config.followedLocalSessions
+    : config?.followedSessions instanceof Map
+      ? config.followedSessions
+      : new Map()
+  const followListeners = config?.followLocalSessionListeners instanceof Set
+    ? config.followLocalSessionListeners
+    : new Set()
 
   const handles = new Map() // sessionId -> { dispose, createdAt, lastActivityAt }
   const coldLastTouched = new Map() // sessionId -> timestamp
@@ -337,12 +331,6 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       }, sweepIntervalMs)
       timer.unref?.()
       disposers.push(() => clearInterval(timer))
-    }
-
-    const anchor = ctx?.root ?? ctx
-    if (anchor && typeof anchor === 'object') {
-      anchor[MEMORY_GUARD_KEY] = guard
-      disposers.push(() => { if (anchor[MEMORY_GUARD_KEY] === guard) delete anchor[MEMORY_GUARD_KEY] })
     }
 
     return () => {

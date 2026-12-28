@@ -3995,17 +3995,10 @@ export function apply(ctx, options = {}) {
   if (!runtimeInterface || typeof runtimeInterface.wrapHostCarrier !== 'function' || typeof runtimeInterface.encodeBrowser !== 'function' || !runtimeInterface.connection || typeof runtimeInterface.connection.requestRejection !== 'function' || typeof runtimeInterface.connection.ownerRequestRejection !== 'function') throw new TypeError('runtimeInterface with owner-authorized connection/wrapHostCarrier/encodeBrowser is required')
   const perHost = options.perHost === undefined ? ctx.perHost : options.perHost
   const webRuntime = { webServer: ctx.webServer, authorizeRequest: request => runtimeInterface.connection.requestRejection(request) }
-  const anchor = ctx.root ?? ctx
-  const followedKey = Symbol.for('dsh-remote-hosts.followedLocalSessions')
-  const listenersKey = Symbol.for('dsh-remote-hosts.followedLocalSessionListeners')
-  if (!(anchor[followedKey] instanceof Map)) anchor[followedKey] = new Map()
-  if (!(anchor[listenersKey] instanceof Set)) anchor[listenersKey] = new Set()
   const hub = new BrowserHostHub({
     ...options,
     perHost,
     runtimeInterface,
-    followedLocalSessions: options.followedLocalSessions ?? anchor[followedKey],
-    followLocalSessionListeners: options.followLocalSessionListeners ?? anchor[listenersKey],
     directoryCacheFile: options.directoryCacheFile ?? join(homedir(), '.dsh', 'cache', 'remote-hosts-directory-v1.json'),
     directoryCacheTtlMs: options.directoryCacheTtlMs ?? 30_000,
   })

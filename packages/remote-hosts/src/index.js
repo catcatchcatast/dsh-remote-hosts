@@ -16,10 +16,16 @@ const OPTIONAL_MOBILE_MODULES = Object.freeze([
 export const name = 'remote-hosts'
 export const modules = Object.freeze({ bootstrap, interactions, carriers, hub, settings, memoryGuard })
 export function apply(ctx, config = {}) {
+  const followedLocalSessions = new Map()
+  const followLocalSessionListeners = new Set()
   for (const plugin of Object.values(modules)) {
     const options = config.modules?.[plugin.name]
     if (options === false) continue
-    ctx.plugin(plugin, options && typeof options === 'object' ? options : {})
+    const base = options && typeof options === 'object' ? options : {}
+    const pluginConfig = (plugin === hub || plugin === memoryGuard)
+      ? { followedLocalSessions, followLocalSessionListeners, ...base }
+      : base
+    ctx.plugin(plugin, pluginConfig)
   }
   const mobileEnabled = config.mobile === true
   for (const entry of OPTIONAL_MOBILE_MODULES) {

@@ -1402,9 +1402,9 @@ test('session-memory-guard-rc1: evicts strictly idle agents & cold cache while p
     },
   }
 
-  const root = {}
+  const followedSessions = new Map()
+  const followListeners = new Set()
   const ctx = {
-    root,
     agents,
     sessionQuery,
     on(event, fn) {
@@ -1421,6 +1421,8 @@ test('session-memory-guard-rc1: evicts strictly idle agents & cold cache while p
   const guard = createSessionMemoryGuard(ctx, {
     now: () => clock,
     disableTimer: true,
+    followedLocalSessions: followedSessions,
+    followLocalSessionListeners: followListeners,
     idleEvictMs: 15 * 60_000,
     heavyIdleEvictMs: 5 * 60_000,
     heavyEventThreshold: 500,
@@ -1445,8 +1447,6 @@ test('session-memory-guard-rc1: evicts strictly idle agents & cold cache while p
     assert.ok(rRunning && rPending && rFollowed && rHeavy && rLight)
 
     // Wire BrowserHostHub with shared followedLocalSessions and open a live local session/follow
-    const followedSessions = sharedFollowedSessions(ctx)
-    const followListeners = sharedFollowListeners(ctx)
     followedSessions.set('s-cold-followed', 1)
     let releaseFollow
     const followClosed = new Promise(resolve => { releaseFollow = resolve })
