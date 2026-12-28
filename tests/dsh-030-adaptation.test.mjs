@@ -1361,6 +1361,170 @@ test('0.4.0-rc.1 searchStream multi-host aggregation + workspaceFiles/search and
   assert.equal(doneFrame.complete, true)
 })
 
+test('session-memory-guard-rc1: evicts strictly idle agents & cold cache while protecting active/followed sessions', async () => {
+  const { createSessionMemoryGuard, sharedFollowedSessions, sharedFollowListeners } = await import('../packages/session-memory-guard-rc1/src/index.js')
+  const { BrowserHostHub } = await import('../packages/browser-host-hub-rc1/src/index.js')
+
+  let clock = 1_000_000
+  const liveAgents = new Map()
+  const disposed = []
+  const listeners = new Map()
+  const pendingActivities = new Map()
+
+  const agents = {
+    async create(id, { status = 'idle', seq = 10 } = {}) {
+      const agent = { id, status, session: { id, seq } }
+      liveAgents.set(id, agent)
+      return {
+        agent,
+        async dispose() {
+          disposed.push(id)
+          liveAgents.delete(id)
+        },
+      }
+    },
+    async resume(id, opts) { return this.create(id, opts) },
+    async createFromData(id, opts) { return this.create(id, opts) },
+    list() { return [...liveAgents.values()] },
+  }
+
+  const obsCache = new Map([
+    ['s-cold-idle', { refs: 0, revision: '1' }],
+    ['s-cold-pinned', { refs: 1, revision: '2' }],
+    ['s-cold-followed', { refs: 0, revision: '3' }],
+  ])
+  const sessionQuery = {
+    _observations: {
+      cacheCapacity: 5,
+      cache: obsCache,
+      evictPastCapacity() {},
+      async read(sessionId) { return { sessionId } },
+    },
+  }
+
+  const root = {}
+  const ctx = {
+    root,
+    agents,
+    sessionQuery,
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, new Set())
+      listeners.get(event).add(fn)
+      return () => listeners.get(event).delete(fn)
+    },
+    async serial(event, payload) {
+      if (event === 'workspace/session-activity') return pendingActivities.get(payload.sessionId) ?? []
+      return []
+    },
+  }
+
+  const guard = createSessionMemoryGuard(ctx, {
+    now: () => clock,
+    disableTimer: true,
+    idleEvictMs: 15 * 60_000,
+    heavyIdleEvictMs: 5 * 60_000,
+    heavyEventThreshold: 500,
+    maxIdleLiveAgents: 2,
+    minPressureIdleMs: 60_000,
+    coldCacheCapacity: 1,
+    coldIdleEvictMs: 3 * 60_000,
+  })
+  const stop = guard.start()
+
+  try {
+    // Cold cache capacity is dynamically capped to 1
+    assert.equal(sessionQuery._observations.cacheCapacity, 1)
+
+    // Register 5 agents via wrapped ctx.agents
+    const rRunning = await agents.resume('s-running', { status: 'running', seq: 2000 })
+    const rPending = await agents.resume('s-pending', { status: 'idle', seq: 2000 })
+    pendingActivities.set('s-pending', [{ kind: 'approval' }])
+    const rFollowed = await agents.resume('s-followed', { status: 'idle', seq: 2000 })
+    const rHeavy = await agents.resume('s-heavy', { status: 'idle', seq: 1500 })
+    const rLight = await agents.resume('s-light', { status: 'idle', seq: 50 })
+    assert.ok(rRunning && rPending && rFollowed && rHeavy && rLight)
+
+    // Wire BrowserHostHub with shared followedLocalSessions and open a live local session/follow
+    const followedSessions = sharedFollowedSessions(ctx)
+    const followListeners = sharedFollowListeners(ctx)
+    followedSessions.set('s-cold-followed', 1)
+    let releaseFollow
+    const followClosed = new Promise(resolve => { releaseFollow = resolve })
+    const hub = createBrowserHostHub({
+      browserVersion: '0.4.0-rc.1',
+      selectedHost: 'local',
+      followedLocalSessions: followedSessions,
+      followLocalSessionListeners: followListeners,
+      perHost: {
+        local: {
+          upstreamVersion: '0.4.0-rc.1',
+          async call() { return { ok: true, value: {} } },
+          async *open(endpoint, payload, signal) {
+            if (endpoint === 'session/follow') {
+              yield { type: 'snapshot', header: { id: 's-followed' }, projections: {}, cursor: 1, records: [], hasMore: false }
+              await new Promise(resolve => {
+                signal.addEventListener('abort', resolve, { once: true })
+                followClosed.then(resolve)
+              })
+            }
+          },
+        },
+      },
+    })
+
+    const followAbort = new AbortController()
+    const followIter = hub.open('session/follow', {
+      args: { request: { address: { kind: 'session', sessionId: 's-followed' } } },
+    }, followAbort.signal)[Symbol.asyncIterator]()
+    const snap = await followIter.next()
+    assert.equal(snap.value.type, 'snapshot')
+    assert.equal(followedSessions.get('s-followed'), 1)
+
+    // Seed cold timestamp at clock = 1_000_000, then advance 6 minutes (> heavyIdleEvictMs=5m & coldIdleEvictMs=3m, < idleEvictMs=15m)
+    await guard.sweep()
+    clock += 6 * 60_000
+    const res1 = await guard.sweep()
+
+    // Only s-heavy (seq=1500 >= 500, idle 6m >= 5m) and s-cold-idle (refs=0, unfollowed, idle 6m >= 3m) are evicted!
+    assert.deepEqual(res1.liveEvicted, ['s-heavy'])
+    assert.deepEqual(res1.coldEvicted, ['s-cold-idle'])
+    assert.equal(liveAgents.has('s-running'), true)
+    assert.equal(liveAgents.has('s-pending'), true)
+    assert.equal(liveAgents.has('s-followed'), true)
+    assert.equal(liveAgents.has('s-light'), true)
+    assert.equal(obsCache.has('s-cold-pinned'), true)
+    assert.equal(obsCache.has('s-cold-followed'), true)
+
+    // Unfollow s-followed: refcount drops to 0 AND lastActivityAt resets so it is NOT evicted immediately
+    followAbort.abort()
+    releaseFollow()
+    await followIter.return?.()
+    assert.equal(followedSessions.has('s-followed'), false)
+
+    const resAfterUnfollow = await guard.sweep()
+    assert.deepEqual(resAfterUnfollow.liveEvicted, [])
+    assert.equal(liveAgents.has('s-followed'), true)
+
+    // Advance 6 more minutes (> heavyIdleEvictMs=5m for s-followed; total 12m < 15m for s-light)
+    clock += 6 * 60_000
+    const res2 = await guard.sweep()
+    assert.deepEqual(res2.liveEvicted, ['s-followed'])
+    assert.equal(liveAgents.has('s-light'), true)
+
+    // Advance 4 more minutes (total 16m >= 15m for s-light)
+    clock += 4 * 60_000
+    const res3 = await guard.sweep()
+    assert.deepEqual(res3.liveEvicted, ['s-light'])
+    assert.deepEqual(disposed, ['s-heavy', 's-followed', 's-light'])
+    assert.equal(guard.stats().totalLiveEvicted, 3)
+    assert.equal(guard.stats().totalColdEvicted, 1)
+  } finally {
+    stop()
+  }
+  // Teardown cleanly restores original cacheCapacity and ctx.agents methods
+  assert.equal(sessionQuery._observations.cacheCapacity, 5)
+})
+
 
 
 

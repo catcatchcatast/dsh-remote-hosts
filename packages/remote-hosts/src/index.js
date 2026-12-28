@@ -4,6 +4,7 @@ import * as interactions from '../lib/modules/mobile-interactions-compat-rc1/ind
 import * as carriers from '../lib/modules/rc1-host-carriers/index.js'
 import * as hub from '../lib/modules/browser-host-hub-rc1/index.js'
 import * as settings from '../lib/modules/remote-hosts-settings-rc1/index.js'
+import * as memoryGuard from '../lib/modules/session-memory-guard-rc1/index.js'
 
 const OPTIONAL_MOBILE_MODULES = Object.freeze([
   { name: 'mobile-controller-compat-rc1', specifier: '../lib/modules/mobile-controller-compat-rc1/index.js' },
@@ -13,7 +14,7 @@ const OPTIONAL_MOBILE_MODULES = Object.freeze([
 ])
 
 export const name = 'remote-hosts'
-export const modules = Object.freeze({ bootstrap, interactions, carriers, hub, settings })
+export const modules = Object.freeze({ bootstrap, interactions, carriers, hub, settings, memoryGuard })
 export function apply(ctx, config = {}) {
   for (const plugin of Object.values(modules)) {
     const options = config.modules?.[plugin.name]

@@ -2139,6 +2139,8 @@ export class BrowserHostHub {
   #prewarmedHosts = new Set()
   #controlCoalesceMs = DEFAULT_CONTROL_COALESCE_MS
   #activityCoalesceMs = DEFAULT_ACTIVITY_COALESCE_MS
+  #followedLocalSessions
+  #followLocalSessionListeners
 
   filePreviewCache() { return this.#filePreviewCache ??= new FilePreviewCache() }
   closeFilePreviews() { this.#filePreviewCache?.close() }
@@ -2183,6 +2185,8 @@ export class BrowserHostHub {
     this.#retryDelayMs = Math.max(0, Number.isFinite(options.retryDelayMs) ? options.retryDelayMs : DEFAULT_RETRY_DELAY_MS)
     this.#maxRetryDelayMs = Math.max(this.#retryDelayMs, Number.isFinite(options.maxRetryDelayMs) ? options.maxRetryDelayMs : DEFAULT_MAX_RETRY_DELAY_MS)
     this.#initialBaselineTimeoutMs = Math.max(0, Number.isFinite(options.initialBaselineTimeoutMs) ? options.initialBaselineTimeoutMs : DEFAULT_INITIAL_BASELINE_TIMEOUT_MS)
+    this.#followedLocalSessions = options.followedLocalSessions instanceof Map ? options.followedLocalSessions : new Map()
+    this.#followLocalSessionListeners = options.followLocalSessionListeners instanceof Set ? options.followLocalSessionListeners : new Set()
     this.#aggregateHostTimeoutMs = Math.max(1, Number.isFinite(options.aggregateHostTimeoutMs) ? options.aggregateHostTimeoutMs : DEFAULT_AGGREGATE_HOST_TIMEOUT_MS)
     this.#sessionListRefreshTimeoutMs = Math.max(this.#aggregateHostTimeoutMs, Number.isFinite(options.sessionListRefreshTimeoutMs) ? options.sessionListRefreshTimeoutMs : DEFAULT_SESSION_LIST_REFRESH_TIMEOUT_MS)
     this.#controlCoalesceMs = Math.max(0, Number.isFinite(options.controlCoalesceMs) ? options.controlCoalesceMs : DEFAULT_CONTROL_COALESCE_MS)
@@ -3147,6 +3151,12 @@ export class BrowserHostHub {
     let count = 0
     let lastSeq
     const sessionId = this.#diagnosticSessionId(endpoint, payload)
+    const trackedLocalFollowId = endpoint === 'session/follow' && hostId === 'local' && typeof sessionId === 'string' && sessionId ? sessionId : undefined
+    if (trackedLocalFollowId !== undefined) {
+      const nextCount = (this.#followedLocalSessions.get(trackedLocalFollowId) ?? 0) + 1
+      this.#followedLocalSessions.set(trackedLocalFollowId, nextCount)
+      for (const listener of this.#followLocalSessionListeners) { try { listener(trackedLocalFollowId, nextCount) } catch {} }
+    }
     const makeStreamEncoder = this.#runtimeInterface?.createBrowserStreamEncoder?.bind(this.#runtimeInterface) ?? createBrowserStreamEncoder
     this.#recordDiagnostic({ phase: 'stream_open', endpoint, hostId, sessionId })
     try {
@@ -3194,6 +3204,12 @@ export class BrowserHostHub {
         throw terminalError
       }
     } finally {
+      if (trackedLocalFollowId !== undefined) {
+        const nextCount = Math.max(0, (this.#followedLocalSessions.get(trackedLocalFollowId) ?? 1) - 1)
+        if (nextCount === 0) this.#followedLocalSessions.delete(trackedLocalFollowId)
+        else this.#followedLocalSessions.set(trackedLocalFollowId, nextCount)
+        for (const listener of this.#followLocalSessionListeners) { try { listener(trackedLocalFollowId, nextCount) } catch {} }
+      }
       outerSignal.removeEventListener('abort', stop)
       lifetime.abort()
       streamEncoder?.close?.()
@@ -3979,10 +3995,17 @@ export function apply(ctx, options = {}) {
   if (!runtimeInterface || typeof runtimeInterface.wrapHostCarrier !== 'function' || typeof runtimeInterface.encodeBrowser !== 'function' || !runtimeInterface.connection || typeof runtimeInterface.connection.requestRejection !== 'function' || typeof runtimeInterface.connection.ownerRequestRejection !== 'function') throw new TypeError('runtimeInterface with owner-authorized connection/wrapHostCarrier/encodeBrowser is required')
   const perHost = options.perHost === undefined ? ctx.perHost : options.perHost
   const webRuntime = { webServer: ctx.webServer, authorizeRequest: request => runtimeInterface.connection.requestRejection(request) }
+  const anchor = ctx.root ?? ctx
+  const followedKey = Symbol.for('dsh-remote-hosts.followedLocalSessions')
+  const listenersKey = Symbol.for('dsh-remote-hosts.followedLocalSessionListeners')
+  if (!(anchor[followedKey] instanceof Map)) anchor[followedKey] = new Map()
+  if (!(anchor[listenersKey] instanceof Set)) anchor[listenersKey] = new Set()
   const hub = new BrowserHostHub({
     ...options,
     perHost,
     runtimeInterface,
+    followedLocalSessions: options.followedLocalSessions ?? anchor[followedKey],
+    followLocalSessionListeners: options.followLocalSessionListeners ?? anchor[listenersKey],
     directoryCacheFile: options.directoryCacheFile ?? join(homedir(), '.dsh', 'cache', 'remote-hosts-directory-v1.json'),
     directoryCacheTtlMs: options.directoryCacheTtlMs ?? 30_000,
   })
