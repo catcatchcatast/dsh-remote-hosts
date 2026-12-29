@@ -38,6 +38,12 @@ export const panoramaMethods = Object.freeze({
 })
 
 const MUX_MAX_PAYLOAD = 32 * 1024 * 1024
+const FINITE_STREAM_ENDPOINTS = new Set([
+  'job/follow',
+  'userQuestions/attachWait',
+  'userQuestions/watchTimeout',
+  'session/searchStream',
+])
 
 function directHttpsFetch(inputUrl, init, connectIp, servername) {
   const url = inputUrl instanceof URL ? inputUrl : new URL(inputUrl)
@@ -410,7 +416,7 @@ export async function createCarrier(origin, authenticatedUrl, WebSocket, signal,
             continue
           }
           if (stream.ended) {
-            if (stream.normalEnd && (endpoint === 'job/follow' || endpoint === 'userQuestions/attachWait' || endpoint === 'userQuestions/watchTimeout')) return
+            if (stream.normalEnd && FINITE_STREAM_ENDPOINTS.has(endpoint)) return
             throw new Error('CARRIER_STREAM_ENDED')
           }
           await new Promise(resolve => { wake = resolve })

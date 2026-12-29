@@ -2515,10 +2515,14 @@ export class BrowserHostHub {
   }
 
   #recordSessionEvent(hostId, raw) {
-    const mappedAdded = raw?.type === 'emit' && raw.event === 'api-session/added' && isRecord(raw.args?.[0])
-      ? mapSessionListItem(raw.args[0], hostId, this.#codec)
-      : undefined
-    this.#directoryCache?.applySessionEvent(hostId, raw, mappedAdded)
+    // Defer api-session/removed eviction from directoryCache until #reconcileRemovedSessions
+    // verifies the session is truly absent on disk (not just evicted from RAM by memory guard).
+    if (!(raw?.type === 'emit' && raw.event === 'api-session/removed')) {
+      const mappedAdded = raw?.type === 'emit' && raw.event === 'api-session/added' && isRecord(raw.args?.[0])
+        ? mapSessionListItem(raw.args[0], hostId, this.#codec)
+        : undefined
+      this.#directoryCache?.applySessionEvent(hostId, raw, mappedAdded)
+    }
     const sessionId = rawSessionIdentity(sessionIdFromEvent(raw), hostId, this.#codec)
     if (sessionId !== undefined) this.#bumpSessionListSessionVersion(hostId, sessionId)
   }
@@ -3486,9 +3490,11 @@ export class BrowserHostHub {
         state.removedIds.delete(id)
         if ((this.#sessionListSessionVersions.get(hostId)?.get(id) ?? 0) !== version) continue
         const item = items.get(id)
-        queue.push({ hostId, generation, frame: item
+        const frame = item
           ? { type: 'emit', event: 'api-session/added', args: [item] }
-          : { type: 'emit', event: 'api-session/removed', args: [this.#codec.encodeCompositeId(hostId, id)] } })
+          : { type: 'emit', event: 'api-session/removed', args: [this.#codec.encodeCompositeId(hostId, id)] }
+        this.#directoryCache?.applySessionEvent(hostId, frame, item)
+        queue.push({ hostId, generation, frame })
       }
       applied = true
     }).finally(() => {

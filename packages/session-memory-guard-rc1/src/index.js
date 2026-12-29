@@ -32,6 +32,16 @@ function positiveInt(value, fallback, min = 0) {
   return Number.isFinite(value) && value >= min ? Math.floor(value) : fallback
 }
 
+function extractFollowSessionId(request) {
+  if (!request || typeof request !== 'object') return undefined
+  const addr = request.address
+  if (addr && typeof addr === 'object') {
+    if (addr.kind === 'session' && typeof addr.sessionId === 'string' && addr.sessionId) return addr.sessionId
+    if (addr.kind === 'subagent' && typeof addr.childSessionId === 'string' && addr.childSessionId) return addr.childSessionId
+  }
+  return typeof request.sessionId === 'string' && request.sessionId ? request.sessionId : undefined
+}
+
 export function sharedFollowedSessions() {
   return new Map()
 }
@@ -65,10 +75,13 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     : new Set()
 
   const handles = new Map() // sessionId -> { dispose, createdAt, lastActivityAt }
+  const nativeFollowedSessions = new Map() // sessionId -> active session/follow stream count (local + remote gateway + mobile)
+  const activeUploads = new Map() // sessionId -> in-flight uploadStream/uploadImageStream/upload count
   const coldLastTouched = new Map() // sessionId -> timestamp
   const evicting = new Set()
   let agentsService
   let sessionQueryService
+  let fileUploadsService
   let sweeping = false
   let totalLiveEvicted = 0
   let totalColdEvicted = 0
@@ -82,7 +95,121 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     if (coldLastTouched.has(id)) coldLastTouched.set(id, ts)
   }
 
-  const isFollowed = id => (followedSessions.get(id) ?? 0) > 0
+  const isFollowed = id => (followedSessions.get(id) ?? 0) > 0 || (nativeFollowedSessions.get(id) ?? 0) > 0
+
+  const hasStagedUploads = agent => {
+    const id = agent?.id
+    if (typeof id === 'string' && (activeUploads.get(id) ?? 0) > 0) return true
+    const staged = fileUploadsService?.stagedFiles?.get?.(agent?.session)
+    return Boolean(staged && typeof staged.size === 'number' && staged.size > 0)
+  }
+
+  const attachSessionController = controller => {
+    if (!controller || typeof controller !== 'object') return () => {}
+    const target = typeof controller.webController?.follow === 'function'
+      ? controller.webController
+      : typeof controller.follow === 'function'
+        ? controller
+        : undefined
+    if (!target) return () => {}
+    const original = target.follow
+    const bound = original.bind(target)
+    const wrapped = function (request, signal) {
+      const sid = extractFollowSessionId(request)
+      if (!sid || signal?.aborted) return bound(request, signal)
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort)
+        const next = Math.max(0, (nativeFollowedSessions.get(sid) ?? 1) - 1)
+        if (next === 0) nativeFollowedSessions.delete(sid)
+        else nativeFollowedSessions.set(sid, next)
+        touch(sid)
+      }
+      const onAbort = () => release()
+      nativeFollowedSessions.set(sid, (nativeFollowedSessions.get(sid) ?? 0) + 1)
+      touch(sid)
+      signal?.addEventListener?.('abort', onAbort, { once: true })
+      let inner
+      try {
+        inner = bound(request, signal)
+      } catch (error) {
+        release()
+        throw error
+      }
+      return (async function* () {
+        try {
+          yield* inner
+        } finally {
+          release()
+        }
+      })()
+    }
+    target.follow = wrapped
+    return () => {
+      if (target.follow === wrapped) target.follow = original
+      nativeFollowedSessions.clear()
+    }
+  }
+
+  const attachFileUploads = fileUploads => {
+    if (!fileUploads || typeof fileUploads !== 'object') return () => {}
+    fileUploadsService = fileUploads
+    const restorers = []
+    const beginUpload = sid => {
+      if (typeof sid !== 'string' || !sid) return () => {}
+      activeUploads.set(sid, (activeUploads.get(sid) ?? 0) + 1)
+      touch(sid)
+      let done = false
+      return () => {
+        if (done) return
+        done = true
+        const next = Math.max(0, (activeUploads.get(sid) ?? 1) - 1)
+        if (next === 0) activeUploads.delete(sid)
+        else activeUploads.set(sid, next)
+        touch(sid)
+      }
+    }
+    for (const method of ['uploadStream', 'uploadImageStream']) {
+      const original = fileUploads[method]
+      if (typeof original !== 'function') continue
+      const bound = original.bind(fileUploads)
+      const wrapped = async function (request, ...rest) {
+        const end = beginUpload(request?.sessionId)
+        try {
+          return await bound(request, ...rest)
+        } finally {
+          end()
+        }
+      }
+      fileUploads[method] = wrapped
+      restorers.push(() => {
+        if (fileUploads[method] === wrapped) fileUploads[method] = original
+      })
+    }
+    if (typeof fileUploads.upload === 'function') {
+      const original = fileUploads.upload
+      const bound = original.bind(fileUploads)
+      const wrapped = async function (agent, ...rest) {
+        const end = beginUpload(agent?.id)
+        try {
+          return await bound(agent, ...rest)
+        } finally {
+          end()
+        }
+      }
+      fileUploads.upload = wrapped
+      restorers.push(() => {
+        if (fileUploads.upload === wrapped) fileUploads.upload = original
+      })
+    }
+    return () => {
+      for (const restore of restorers.reverse()) restore()
+      activeUploads.clear()
+      if (fileUploadsService === fileUploads) fileUploadsService = undefined
+    }
+  }
 
   const hasPendingActivity = async id => {
     if (typeof ctx?.serial !== 'function') return false
@@ -215,6 +342,7 @@ export function createSessionMemoryGuard(ctx, config = {}) {
         if (evicting.has(id)) { skipped.push({ id, reason: 'evicting' }); continue }
         if (agent.status !== 'idle') { touch(id); skipped.push({ id, reason: 'running' }); continue }
         if (isFollowed(id)) { touch(id); skipped.push({ id, reason: 'followed' }); continue }
+        if (hasStagedUploads(agent)) { touch(id); skipped.push({ id, reason: 'staged-uploads' }); continue }
         const rec = handles.get(id)
         if (!rec) { skipped.push({ id, reason: 'no-disposer' }); continue }
         if (await hasPendingActivity(id)) { touch(id); skipped.push({ id, reason: 'pending-activity' }); continue }
@@ -247,8 +375,8 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       for (const item of toEvict) {
         const { id, agent, rec } = item
         // Re-verify invariants right before disposing (state may have changed during async checks)
-        if (agent.status !== 'idle' || isFollowed(id) || await hasPendingActivity(id)) {
-          skipped.push({ id, reason: 'raced-active' })
+        if (agent.status !== 'idle' || isFollowed(id) || hasStagedUploads(agent) || await hasPendingActivity(id)) {
+          skipped.push({ id, reason: hasStagedUploads(agent) ? 'staged-uploads' : 'raced-active' })
           continue
         }
         evicting.add(id)
@@ -282,6 +410,7 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       liveAgents: typeof agentsService?.list === 'function' ? agentsService.list().length : 0,
       trackedDisposers: handles.size,
       followedLocalSessions: followedSessions.size,
+      nativeFollowedSessions: nativeFollowedSessions.size,
       coldCachedEntries: obsCache instanceof Map ? obsCache.size : 0,
       coldCacheCapacity: sessionQueryService?._observations?.cacheCapacity ?? null,
       totalLiveEvicted,
@@ -320,9 +449,19 @@ export function createSessionMemoryGuard(ctx, config = {}) {
         const detach = attachSessionQuery(scoped.sessionQuery)
         scoped.effect(() => detach, `${name}: session-query-cold-guard`)
       })
+      ctx.inject(['sessionController'], scoped => {
+        const detach = attachSessionController(scoped.sessionController)
+        scoped.effect(() => detach, `${name}: session-controller-follow-guard`)
+      })
+      ctx.inject(['fileUploads'], scoped => {
+        const detach = attachFileUploads(scoped.fileUploads)
+        scoped.effect(() => detach, `${name}: file-uploads-staged-guard`)
+      })
     } else {
       if (ctx?.agents) disposers.push(attachAgents(ctx.agents))
       if (ctx?.sessionQuery) disposers.push(attachSessionQuery(ctx.sessionQuery))
+      if (ctx?.sessionController) disposers.push(attachSessionController(ctx.sessionController))
+      if (ctx?.fileUploads) disposers.push(attachFileUploads(ctx.fileUploads))
     }
 
     if (config?.disableTimer !== true) {
@@ -345,6 +484,8 @@ export function createSessionMemoryGuard(ctx, config = {}) {
   const guard = {
     attachAgents,
     attachSessionQuery,
+    attachSessionController,
+    attachFileUploads,
     touch,
     sweep,
     sweepCold,
