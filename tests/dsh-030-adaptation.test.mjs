@@ -1248,6 +1248,35 @@ test('remote host session/control reconnect never resets browser $events when id
     assert.equal((await closeP).done, true, 'cleared projection key silently closes only session/control')
     await new Promise(r => setTimeout(r, 30))
     assert.equal(eventsClosed, false, '$events must NOT be reset when a remote projection key clears at higher seq')
+
+    // Case 3: peer drops & reconnects with a dynamic projection changing at the SAME asOfSeq (15 -> 15).
+    // Only session/control reopens silently; $events MUST remain open (no UI "未命名" / "Reconnecting..." flash)!
+    const ctrl2 = hub.open('session/control', { __pageId: 'p1', args: {} }, ac.signal)
+    const firstCtrl2 = ctrl2.next()
+    while (controls.length < 4) await new Promise(r => setTimeout(r, 5))
+    controls[3].push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-live': { asOfSeq: 15, values: { title: 'Live Updated', sessionStats: { elapsedMs: 1000 } } },
+        },
+      },
+    })
+    assert.equal((await firstCtrl2).value.type, 'baseline')
+    const sameSeqCloseP = ctrl2.next()
+    controls[3].end()
+    while (controls.length < 5) await new Promise(r => setTimeout(r, 5))
+    controls[4].push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-live': { asOfSeq: 15, values: { title: 'Live Updated', sessionStats: { elapsedMs: 2500 } } },
+        },
+      },
+    })
+    assert.equal((await sameSeqCloseP).done, true, 'same-asOfSeq dynamic projection diff silently closes only session/control')
+    await new Promise(r => setTimeout(r, 30))
+    assert.equal(eventsClosed, false, '$events must NOT be reset when a remote projection value mutates at the same asOfSeq')
     void evWatch
   } finally {
     ac.abort()

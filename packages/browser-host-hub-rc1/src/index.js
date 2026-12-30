@@ -1130,18 +1130,23 @@ function replacementIncrements(endpoint, previous, next, combined, batchedContro
   // Reconnect baseline diffing for session/control:
   // - Idle/evicted sessions absent from `next.projections` are normal after a
   //   remote host reconnect; official `replaceControlBaseline` leaves them untouched.
-  // - True sequence rewind (`asOfSeq` decreased, or mutated at the same `asOfSeq`)
-  //   requires retiring `$events` so the SDK resets its per-session watermarks.
-  // - Cleared projection keys at `asOfSeq >= prior` can be reconciled cleanly by
-  //   reopening ONLY `session/control` (`RemoteSnapshotStream` calls `seed()`),
-  //   without resetting `$events` or popping "Reconnecting..." in the UI.
+  // - True sequence rewind (`asOfSeq` decreased) requires retiring `$events` so
+  //   the SDK resets its per-session watermarks.
+  // - Cleared projection keys or dynamic in-memory projection value updates at
+  //   the same `asOfSeq` (e.g. `sessionStats`, `subagentTiming`, `inbox`) must
+  //   NOT retire `$events` (which clears `SessionManager.sessions` and flashes
+  //   "未命名" / "Reconnecting..." in the UI); reconcile silently by reopening
+  //   ONLY `session/control` so `RemoteSnapshotStream` calls `seed()`.
   let needsControlReopen = false
   for (const [sessionId, projection] of Object.entries(previous.projections)) {
     const nextProjection = next.projections[sessionId]
     if (nextProjection === undefined) continue
     const values = nextProjection.values ?? {}
     if (nextProjection.asOfSeq < projection.asOfSeq) return { resetConnection: true }
-    if (nextProjection.asOfSeq === projection.asOfSeq && Object.keys(projection.values).some(key => own(values, key) && !isDeepStrictEqual(projection.values[key], values[key]))) return { resetConnection: true }
+    if (nextProjection.asOfSeq === projection.asOfSeq && Object.keys(projection.values).some(key => own(values, key) && !isDeepStrictEqual(projection.values[key], values[key]))) {
+      needsControlReopen = true
+      continue
+    }
     if (Object.keys(projection.values).some(key => !own(values, key))) needsControlReopen = true
   }
   if (needsControlReopen) return { reopenControl: true }
