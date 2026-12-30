@@ -16,6 +16,9 @@ import {
   createStandardGatewayController,
   resolveStandardGatewayConfig,
   classifyGatewayListenError,
+  isNonRelativeWorkspacePath,
+  resolveRelativeWorkspacePath,
+  MAX_LOCAL_ADAPT_JSON_BYTES,
   DEFAULT_STANDARD_GATEWAY_HOST,
   DEFAULT_STANDARD_GATEWAY_PORT,
   encodeCompositeId,
@@ -1689,5 +1692,195 @@ test('startup hydration auto-retries GATEWAY_HOST_INVALID once Tailscale NIC IP 
     await ctrl2.dispose()
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('standard-gateway security: workspace path validation rejects drive-relative, root-relative, NUL, leading-space, and parent traversal', () => {
+  // Non-relative paths must be flagged so gateway never resolves them against process cwd
+  for (const p of ['C:foo.txt', 'c:sub\\file.txt', '\\Windows\\win.ini', '\\\\server\\share\\a', '/etc/passwd', 'a\0b', '  C:\\Windows\\win.ini', '  C:foo.txt', '  /abs/path', '  \\root']) {
+    assert.equal(isNonRelativeWorkspacePath(p), true, `expected non-relative: ${JSON.stringify(p)}`)
+    assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', p), p)
+    assert.equal(resolveRelativeWorkspacePath('/home/user/demo', p), p)
+  }
+
+  // Relative paths that stay inside cwd resolve properly on both Win32 and POSIX
+  assert.equal(isNonRelativeWorkspacePath(''), false)
+  assert.equal(isNonRelativeWorkspacePath('.'), false)
+  assert.equal(isNonRelativeWorkspacePath('src/app.js'), false)
+  assert.equal(isNonRelativeWorkspacePath('..foo'), false)
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', '.'), 'D:\\project\\demo')
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', 'src/app.js'), 'D:\\project\\demo\\src\\app.js')
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', 'src/../README.md'), 'D:\\project\\demo\\README.md')
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', '..foo'), 'D:\\project\\demo\\..foo')
+  assert.equal(resolveRelativeWorkspacePath('/home/user/demo', 'src/app.js'), '/home/user/demo/src/app.js')
+
+  // Defense-in-depth: parent traversal outside cwd returns original relPath unchanged
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', '../../Windows/win.ini'), '../../Windows/win.ini')
+  assert.equal(resolveRelativeWorkspacePath('D:\\project\\demo', '..\\..\\escape.txt'), '..\\..\\escape.txt')
+  assert.equal(resolveRelativeWorkspacePath('/home/user/demo', '../../etc/passwd'), '../../etc/passwd')
+})
+
+test('standard-gateway security: Layer 4 single-flight + negative cache, host.describe drained-stream fix, 0.4.0 rewrites, and 1 MiB JSON cap', async () => {
+  const upstream = await startMockUpstream()
+  let sessionListCalls = 0
+  const localCarrier = {
+    label: 'Laptop',
+    upstreamVersion: '0.4.0-rc.2',
+    getState: () => ({ phase: 'connected' }),
+    async call(endpoint) {
+      if (endpoint === 'session/list') {
+        sessionListCalls += 1
+        await new Promise(r => setTimeout(r, 30))
+        return {
+          ok: true,
+          value: {
+            items: [
+              { sessionId: 's-known', cwd: 'D:\\project\\demo' },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: {} }
+    },
+    async *open() {},
+  }
+  const perHost = new Map([['local', localCarrier]])
+  const hub = new BrowserHostHub({ perHost, upstreamVersion: '0.4.0-rc.2' })
+  const gateway = createStandardGateway({
+    hub,
+    perHost,
+    upstreamOrigin: upstream.origin,
+    authorizeRequest: req => (req.headers.cookie === VALID_COOKIE ? undefined : 401),
+    handleBffRequest,
+    allowlist: new Set(HOST_RPC_ALLOWLIST),
+    isCompositeId,
+    decodeCompositeId,
+    host: '127.0.0.1',
+    port: 0,
+    getLocalRuntimeVersion: () => '0.4.0-rc.2',
+    sessionCwdSnapshotTtlMs: 5_000,
+  })
+  const addr = await gateway.listen()
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+  const localScopeHeaders = {
+    'Content-Type': 'application/json',
+    Cookie: VALID_COOKIE,
+    'X-DSH-Gateway-Scope': 'local',
+  }
+
+  try {
+    // 1. Non-relative/malformed workspace paths must NOT trigger session/list and must NOT be rewritten
+    for (const badPath of ['C:foo.txt', '\\Windows\\win.ini', 'a\0b', '  C:\\Windows\\win.ini']) {
+      const beforeCount = upstream.receivedCalls.length
+      const res = await fetch(`${baseUrl}/api/workspaceFiles/stat`, {
+        method: 'POST',
+        headers: localScopeHeaders,
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'bad-path',
+          method: 'workspaceFiles/stat',
+          payload: { args: { workspaceFileScopeId: 's-known', path: badPath } },
+        }),
+      })
+      assert.equal(res.status, 200)
+      const forwarded = JSON.parse(upstream.receivedCalls[beforeCount].body)
+      assert.equal(forwarded.payload.args.location.path, badPath, `path must not be rewritten for ${JSON.stringify(badPath)}`)
+    }
+    assert.equal(sessionListCalls, 0, 'non-relative paths must not query session/list')
+
+    // 2. Concurrent misses trigger session/list only ONCE (single-flight), and subsequent unknown/random misses hit snapshot/negative cache
+    const burst = await Promise.all([
+      fetch(`${baseUrl}/api/workspaceFiles/stat`, {
+        method: 'POST',
+        headers: localScopeHeaders,
+        body: JSON.stringify({ type: 'client-request', rpcId: 'c-known', method: 'workspaceFiles/stat', payload: { args: { workspaceFileScopeId: 's-known', path: 'src/index.js' } } }),
+      }),
+      ...Array.from({ length: 4 }, (_, i) => fetch(`${baseUrl}/api/workspaceFiles/stat`, {
+        method: 'POST',
+        headers: localScopeHeaders,
+        body: JSON.stringify({ type: 'client-request', rpcId: `c-miss-${i}`, method: 'workspaceFiles/stat', payload: { args: { workspaceFileScopeId: `missing-${i}`, path: 'README.md' } } }),
+      })),
+    ])
+    for (const r of burst) assert.equal(r.status, 200)
+    assert.equal(sessionListCalls, 1, 'concurrent misses must share a single in-flight session/list call')
+    const knownForwarded = upstream.receivedCalls.map(c => JSON.parse(c.body)).find(b => b.rpcId === 'c-known')
+    assert.equal(knownForwarded.payload.args.location.path, 'D:\\project\\demo\\src\\index.js')
+
+    // Repeated misses for same and brand-new unknown sessionIds within 5s TTL must not trigger extra session/list scans
+    for (const sid of ['missing-0', 'missing-new-99', 'missing-new-100']) {
+      const res = await fetch(`${baseUrl}/api/workspaceFiles/stat`, {
+        method: 'POST',
+        headers: localScopeHeaders,
+        body: JSON.stringify({ type: 'client-request', rpcId: `neg-${sid}`, method: 'workspaceFiles/stat', payload: { args: { workspaceFileScopeId: sid, path: 'README.md' } } }),
+      })
+      assert.equal(res.status, 200)
+    }
+    assert.equal(sessionListCalls, 1, 'negative cache & short snapshot must prevent repeat full session/list scans')
+
+    // Traversal relative path stays unrewritten even when session cwd is cached
+    const travStart = upstream.receivedCalls.length
+    const travRes = await fetch(`${baseUrl}/api/workspaceFiles/stat`, {
+      method: 'POST',
+      headers: localScopeHeaders,
+      body: JSON.stringify({ type: 'client-request', rpcId: 'trav-1', method: 'workspaceFiles/stat', payload: { args: { workspaceFileScopeId: 's-known', path: '../../etc/passwd' } } }),
+    })
+    assert.equal(travRes.status, 200)
+    assert.equal(JSON.parse(upstream.receivedCalls[travStart].body).payload.args.location.path, '../../etc/passwd')
+
+    // 3. /api/host.describe with invalid JSON or non-client-request must forward buffered body cleanly (no drained-stream hang)
+    const badJsonStart = upstream.receivedCalls.length
+    const badJsonRes = await fetch(`${baseUrl}/api/host.describe`, {
+      method: 'POST',
+      headers: localScopeHeaders,
+      body: '{not-valid-json',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(badJsonRes.status, 200)
+    assert.equal(upstream.receivedCalls[badJsonStart].path, '/api/host.describe')
+    assert.equal(upstream.receivedCalls[badJsonStart].body, '{not-valid-json')
+
+    const nonRpcStart = upstream.receivedCalls.length
+    const nonRpcRes = await fetch(`${baseUrl}/api/host.describe`, {
+      method: 'POST',
+      headers: localScopeHeaders,
+      body: JSON.stringify({ hello: 'world' }),
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(nonRpcRes.status, 200)
+    assert.equal(upstream.receivedCalls[nonRpcStart].body, JSON.stringify({ hello: 'world' }))
+
+    // Valid /api/host.describe still short-circuits with localVersion
+    const okDesc = await fetch(`${baseUrl}/api/host.describe`, {
+      method: 'POST',
+      headers: localScopeHeaders,
+      body: JSON.stringify({ type: 'client-request', rpcId: 'desc-1', method: 'host.describe', payload: {} }),
+    })
+    assert.equal(okDesc.status, 200)
+    assert.equal((await okDesc.json()).result.value.version, '0.4.0-rc.2')
+
+    // 4. /api/session/page rewrites to /api/session/events on 0.4.0, and all 3 Layer 4 JSON endpoints enforce 1 MiB cap (413)
+    const pageStart = upstream.receivedCalls.length
+    const pageRes = await fetch(`${baseUrl}/api/session/page?foo=1`, {
+      method: 'POST',
+      headers: localScopeHeaders,
+      body: JSON.stringify({ type: 'client-request', rpcId: 'p1', method: 'session/page', payload: { args: { sessionId: 's-known' } } }),
+    })
+    assert.equal(pageRes.status, 200)
+    assert.equal(upstream.receivedCalls[pageStart].path, '/api/session/events')
+    assert.equal(upstream.receivedCalls[pageStart].query, '?foo=1')
+    assert.equal(JSON.parse(upstream.receivedCalls[pageStart].body).method, 'session/events')
+
+    const oversized = JSON.stringify({ type: 'client-request', rpcId: 'big', pad: 'x'.repeat(MAX_LOCAL_ADAPT_JSON_BYTES + 1024) })
+    for (const path of ['/api/host.describe', '/api/session/page', '/api/workspaceFiles/stat']) {
+      const bigRes = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: localScopeHeaders,
+        body: oversized,
+      })
+      assert.equal(bigRes.status, 413, `expected 413 Payload Too Large for oversized ${path}`)
+    }
+  } finally {
+    await gateway.close()
+    await upstream.close()
   }
 })

@@ -300,3 +300,64 @@ test('Bug #3 regression: session-memory-guard-rc1 protects sessions followed via
     stop()
   }
 })
+
+test('Bug #4 regression: session-memory-guard-rc1 unwraps Cordis service proxies, preserves caller ownerCtx on resume/create, and restores cleanly on hot-reload', async () => {
+  const { Context, Service } = await import('@deepseek-ai/cordis')
+  const memoryGuardPlugin = await import('../packages/session-memory-guard-rc1/src/index.js')
+
+  const observedCallers = []
+  let rawAgentsInstance = null
+  class MockAgentsService extends Service {
+    constructor(ctx) {
+      super(ctx, 'agents')
+      rawAgentsInstance = this
+    }
+    list() { return [] }
+    async resume(options) {
+      const ownerCtx = this.ctx
+      observedCallers.push(ownerCtx?.fiber?.name ?? null)
+      // Mirrors official dsh-agent-loop acquireSessionData(): creates effect on ownerCtx
+      const stop = ownerCtx.effect(() => () => {}, 'mock-agent-loop-acquire')
+      stop()
+      return { agent: { id: options.resumeSessionId, status: 'idle', session: { id: options.resumeSessionId, seq: 1 } }, dispose: async () => {} }
+    }
+  }
+
+  const root = new Context()
+  await root.plugin(MockAgentsService).await()
+
+  // Mount session-memory-guard-rc1 through real Cordis ctx.inject(['agents']) proxy
+  const guardFiber1 = root.plugin(memoryGuardPlugin, { disableTimer: true })
+  await guardFiber1.await()
+  assert.equal(Object.hasOwn(rawAgentsInstance, 'resume'), true, 'wrapper installed on raw target')
+
+  // Caller 1 invokes resume while guard is active -> ownerCtx MUST be api-session-controller, NOT session-memory-guard-rc1!
+  let controllerCtx = null
+  const ctrlFiber = root.plugin({
+    name: 'api-session-controller',
+    inject: ['agents'],
+    async apply(ctx) {
+      controllerCtx = ctx
+      await ctx.agents.resume({ resumeSessionId: 's-active' })
+    },
+  })
+  await ctrlFiber.await()
+  assert.equal(observedCallers.at(-1), 'api-session-controller')
+
+  // Simulate hot-reload: dispose guardFiber1 -> own property MUST be removed from raw target!
+  await guardFiber1.dispose()
+  assert.equal(Object.hasOwn(rawAgentsInstance, 'resume'), false, 'detach must cleanly remove wrapper from raw Cordis service instance')
+
+  // Resume AFTER guardFiber1 disposal MUST succeed (would previously throw "cannot create effect on inactive context"!)
+  await controllerCtx.agents.resume({ resumeSessionId: 's-after-unload' })
+  assert.equal(observedCallers.at(-1), 'api-session-controller')
+
+  // Re-mount guardFiber2 (full hot-reload cycle) -> resume still preserves api-session-controller ownerCtx
+  const guardFiber2 = root.plugin(memoryGuardPlugin, { disableTimer: true })
+  await guardFiber2.await()
+  await controllerCtx.agents.resume({ resumeSessionId: 's-after-reload' })
+  assert.equal(observedCallers.at(-1), 'api-session-controller')
+  await guardFiber2.dispose()
+  assert.equal(Object.hasOwn(rawAgentsInstance, 'resume'), false)
+  await ctrlFiber.dispose()
+})

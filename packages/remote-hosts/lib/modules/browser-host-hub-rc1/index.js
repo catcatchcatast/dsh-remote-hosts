@@ -26,7 +26,7 @@ import { canonicalControlFrames, isWeb022RuntimeVersion, isWeb040RuntimeVersion,
 import { decodeBrowserRequest, encodeBrowserResponse, browserStreamFailureCodecSource, browserColdRestoreReaderSource } from 'dsh-runtime-interface/browser'
 
 export { BROWSER_STREAM_PATH, registerStreamMux, serveStreamSocket } from './stream-mux.js'
-export { createStandardGateway, createStandardGatewayController, registerStandardGateway, resolveStandardGatewayConfig, classifyGatewayListenError, DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, OFFICIAL_REMOTE_MUX_PATH, tagWorkspaceFrame } from './standard-gateway.js'
+export { createStandardGateway, createStandardGatewayController, registerStandardGateway, resolveStandardGatewayConfig, classifyGatewayListenError, isNonRelativeWorkspacePath, resolveRelativeWorkspacePath, MAX_LOCAL_ADAPT_JSON_BYTES, DEFAULT_STANDARD_GATEWAY_HOST, DEFAULT_STANDARD_GATEWAY_PORT, OFFICIAL_REMOTE_MUX_PATH, tagWorkspaceFrame } from './standard-gateway.js'
 
 const COLD_DIRECTORY_PHASE = Symbol('cold directory response phase')
 const coldDirectoryHeaders = result => result?.[COLD_DIRECTORY_PHASE] ? { 'X-DSH-Cold-Directory': result[COLD_DIRECTORY_PHASE] } : {}

@@ -4,9 +4,10 @@ import https from 'node:https'
 import net from 'node:net'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix as posixPath, win32 as win32Path } from 'node:path'
 import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer } from 'ws'
+import { WORKSPACE_FILE_ENDPOINTS, adaptWorkspaceFileArgs, isWeb040RuntimeVersion } from 'dsh-runtime-interface'
 import { readInventory } from './host-selector.js'
 import { serveStreamSocket } from './stream-mux.js'
 import { fileProxyRouteKind } from './file-proxy.js'
@@ -31,6 +32,38 @@ const DEFAULT_GATEWAY_HOST = DEFAULT_STANDARD_GATEWAY_HOST
 const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024
 const LOCAL_HOST_ID = 'local'
 const MAX_JSON_PEEK_BYTES = 64 * 1024 * 1024
+export const MAX_LOCAL_ADAPT_JSON_BYTES = 1 * 1024 * 1024
+const MAX_SESSION_CWD_CACHE = 200
+const MAX_SESSION_CWD_MISS_CACHE = 500
+const DEFAULT_SESSION_CWD_SNAPSHOT_TTL_MS = 5_000
+const WORKSPACE_FILE_HTTP_ENDPOINTS = new Set(WORKSPACE_FILE_ENDPOINTS.filter(ep => ep !== 'workspaceFiles/changes'))
+
+export function isNonRelativeWorkspacePath(value) {
+  if (typeof value !== 'string') return true
+  if (value.includes('\0')) return true
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  // Treat POSIX root (/), Windows root-relative (\ or \\ UNC), and any
+  // drive-prefixed path (C:\..., C:/..., or drive-relative C:foo.txt) as
+  // non-relative so the gateway never resolves them against process cwd.
+  return trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)
+}
+
+export function resolveRelativeWorkspacePath(cwd, relPath) {
+  if (typeof cwd !== 'string' || !cwd.trim()) return relPath
+  if (typeof relPath !== 'string' || isNonRelativeWorkspacePath(relPath)) return relPath
+  const trimmed = relPath.trim()
+  const target = trimmed === '' || trimmed === '.' ? '.' : trimmed
+  const isWinCwd = /^[A-Za-z]:[/\\]/.test(cwd) || cwd.startsWith('\\\\')
+  const pathLib = isWinCwd ? win32Path : posixPath
+  const normalizedCwd = pathLib.resolve(cwd)
+  const resolved = pathLib.resolve(normalizedCwd, target)
+  const rel = pathLib.relative(normalizedCwd, resolved)
+  if (rel === '..' || rel.startsWith('..\\') || rel.startsWith('../') || pathLib.isAbsolute(rel)) {
+    return relPath
+  }
+  return resolved
+}
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
@@ -331,7 +364,7 @@ function buildUpstreamAuthRequest(request, upstreamUrl) {
   }
 }
 
-function proxyHttpRequest(upstreamUrl, request, response, { overrideCookie = '', bufferedBody = null, onUnauthorized = null } = {}) {
+function proxyHttpRequest(upstreamUrl, request, response, { overrideCookie = '', bufferedBody = null, overridePath = null, onUnauthorized = null } = {}) {
   const headers = {}
   const connectionTokens = new Set(
     String(request.headers.connection ?? '')
@@ -357,7 +390,7 @@ function proxyHttpRequest(upstreamUrl, request, response, { overrideCookie = '',
     hostname: upstreamUrl.hostname,
     port: upstreamUrl.port,
     method: request.method,
-    path: request.url,
+    path: overridePath ?? request.url,
     headers,
   }, upstreamRes => {
     if (upstreamRes.statusCode === 401 && typeof onUnauthorized === 'function') {
@@ -500,6 +533,7 @@ export function createStandardGateway(options = {}) {
     isRestartAvailable = null,
     bffOptions = {},
     streamOptions = {},
+    sessionCwdSnapshotTtlMs = DEFAULT_SESSION_CWD_SNAPSHOT_TTL_MS,
     officialWebServerTransport = null,
     onDevicesChanged = null,
   } = options
@@ -543,6 +577,122 @@ export function createStandardGateway(options = {}) {
   })
 
   const gatewayHub = createGatewayHubAdapter(hub, { perHost, decodeCompositeId, tagRemoteWorkspaces })
+  const cwdSnapshotTtlMs = Number.isFinite(sessionCwdSnapshotTtlMs) && sessionCwdSnapshotTtlMs >= 0
+    ? Math.floor(sessionCwdSnapshotTtlMs)
+    : DEFAULT_SESSION_CWD_SNAPSHOT_TTL_MS
+  const sessionCwdCache = new Map()
+  const sessionCwdMissCache = new Map()
+  let inFlightSessionList = null
+  let lastSessionListSnapshot = null
+
+  function rememberSessionCwd(sessionId, cwd) {
+    sessionCwdMissCache.delete(sessionId)
+    sessionCwdCache.delete(sessionId)
+    sessionCwdCache.set(sessionId, cwd)
+    while (sessionCwdCache.size > MAX_SESSION_CWD_CACHE) {
+      const oldest = sessionCwdCache.keys().next().value
+      sessionCwdCache.delete(oldest)
+    }
+  }
+
+  function rememberSessionCwdMiss(sessionId, now) {
+    if (cwdSnapshotTtlMs <= 0) return
+    sessionCwdMissCache.delete(sessionId)
+    sessionCwdMissCache.set(sessionId, now + cwdSnapshotTtlMs)
+    while (sessionCwdMissCache.size > MAX_SESSION_CWD_MISS_CACHE) {
+      const oldest = sessionCwdMissCache.keys().next().value
+      sessionCwdMissCache.delete(oldest)
+    }
+  }
+
+  async function fetchLocalSessionList(localCarrier) {
+    if (inFlightSessionList) return inFlightSessionList
+    const pending = Promise.resolve()
+      .then(() => localCarrier.call('session/list', { args: { _request: {} } }))
+      .then(res => {
+        if (res?.ok === true && Array.isArray(res?.value?.items)) {
+          const map = new Map()
+          for (const item of res.value.items) {
+            if (typeof item?.sessionId === 'string' && item.sessionId && typeof item?.cwd === 'string' && item.cwd.trim()) {
+              map.set(item.sessionId, item.cwd)
+            }
+          }
+          if (cwdSnapshotTtlMs > 0) {
+            lastSessionListSnapshot = { map, expiresAt: Date.now() + cwdSnapshotTtlMs }
+          }
+          return { ok: true, map }
+        }
+        return { ok: false, map: null }
+      })
+      .catch(() => ({ ok: false, map: null }))
+      .finally(() => {
+        if (inFlightSessionList === pending) inFlightSessionList = null
+      })
+    inFlightSessionList = pending
+    return pending
+  }
+
+  async function resolveLocalSessionCwd(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return ''
+    const cached = sessionCwdCache.get(sessionId)
+    if (cached) {
+      sessionCwdCache.delete(sessionId)
+      sessionCwdCache.set(sessionId, cached)
+      return cached
+    }
+    const now = Date.now()
+    const missUntil = sessionCwdMissCache.get(sessionId)
+    if (missUntil !== undefined) {
+      if (now < missUntil) return ''
+      sessionCwdMissCache.delete(sessionId)
+    }
+    if (lastSessionListSnapshot) {
+      if (now < lastSessionListSnapshot.expiresAt) {
+        const snapMatch = lastSessionListSnapshot.map.get(sessionId)
+        if (snapMatch) {
+          rememberSessionCwd(sessionId, snapMatch)
+          return snapMatch
+        }
+        rememberSessionCwdMiss(sessionId, now)
+        return ''
+      }
+      lastSessionListSnapshot = null
+    }
+    const localCarrier = perHost?.get?.(LOCAL_HOST_ID)
+    if (typeof localCarrier?.call !== 'function') return ''
+    const result = await fetchLocalSessionList(localCarrier)
+    if (!result.ok || !result.map) return ''
+    const matched = result.map.get(sessionId)
+    if (matched) {
+      rememberSessionCwd(sessionId, matched)
+      return matched
+    }
+    rememberSessionCwdMiss(sessionId, Date.now())
+    return ''
+  }
+
+  async function adaptLocalWorkspaceFileRequestBody(endpoint, bodyBuf) {
+    let parsed
+    try { parsed = JSON.parse(bodyBuf.toString('utf8')) } catch { return bodyBuf }
+    if (parsed?.type !== 'client-request' || !isRecord(parsed?.payload?.args)) return bodyBuf
+    const localVersion = typeof resolveLocalVersion === 'function' ? resolveLocalVersion() : ''
+    let args = parsed.payload.args
+    if (isWeb040RuntimeVersion(localVersion) && args.location === undefined && typeof args.path === 'string') {
+      const hasBaseFile = endpoint === 'workspaceFiles/readBytes'
+        && typeof args.options?.baseFile === 'string'
+        && args.options.baseFile.length > 0
+      if (!hasBaseFile && !isNonRelativeWorkspacePath(args.path)) {
+        const cwd = await resolveLocalSessionCwd(args.workspaceFileScopeId)
+        if (cwd) {
+          const nextPath = resolveRelativeWorkspacePath(cwd, args.path)
+          if (nextPath !== args.path) args = { ...args, path: nextPath }
+        }
+      }
+    }
+    const adaptedArgs = adaptWorkspaceFileArgs(endpoint, args, localVersion)
+    if (adaptedArgs === parsed.payload.args) return bodyBuf
+    return Buffer.from(JSON.stringify({ ...parsed, payload: { ...parsed.payload, args: adaptedArgs } }), 'utf8')
+  }
   const maxFrameBytes = Number.isFinite(streamOptions.maxFrameBytes) ? Math.max(1, Math.floor(streamOptions.maxFrameBytes)) : DEFAULT_MAX_FRAME_BYTES
   const webSocketServer = new WebSocketServer({
     noServer: true,
@@ -594,7 +744,7 @@ export function createStandardGateway(options = {}) {
     },
   }
 
-  async function proxyToUpstreamWithBridge(request, response, bufferedBody = null) {
+  async function proxyToUpstreamWithBridge(request, response, bufferedBody = null, { overridePath = null } = {}) {
     const useBridge = request.__dshGatewayDevice?.via === 'bearer' || request.__dshGatewayDevice?.via === 'cookie'
     const cookie = useBridge ? await upstreamCookieBridge.getCookie() : ''
     let retried = false
@@ -602,6 +752,7 @@ export function createStandardGateway(options = {}) {
       proxyHttpRequest(upstreamUrl, request, response, {
         overrideCookie: nextCookie,
         bufferedBody,
+        overridePath,
         onUnauthorized: (useBridge && !retried && (bufferedBody !== null || ['GET', 'HEAD'].includes(request.method)))
           ? async () => {
             retried = true
@@ -769,8 +920,15 @@ export function createStandardGateway(options = {}) {
       if (request.method === 'POST' && url.pathname === '/api/host.describe') {
         const localVersion = typeof resolveLocalVersion === 'function' ? resolveLocalVersion() : ''
         if (typeof localVersion === 'string' && localVersion.trim()) {
+          let bodyBuf
           try {
-            const bodyBuf = await readBodyBuffer(request, MAX_JSON_PEEK_BYTES)
+            bodyBuf = await readBodyBuffer(request, MAX_LOCAL_ADAPT_JSON_BYTES)
+          } catch (err) {
+            response.writeHead(err instanceof RangeError ? 413 : 400, { 'Cache-Control': 'no-store' })
+            response.end()
+            return
+          }
+          try {
             const parsed = JSON.parse(bodyBuf.toString('utf8'))
             if (parsed?.type === 'client-request' && typeof parsed?.rpcId === 'string') {
               sendJson(response, 200, {
@@ -780,7 +938,43 @@ export function createStandardGateway(options = {}) {
               })
               return
             }
-          } catch { /* fall through to upstream */ }
+          } catch { /* forward already-buffered body to upstream */ }
+          await proxyToUpstreamWithBridge(request, response, bodyBuf)
+          return
+        }
+      }
+      if (request.method === 'POST' && url.pathname === '/api/session/page' && isWeb040RuntimeVersion(typeof resolveLocalVersion === 'function' ? resolveLocalVersion() : '')) {
+        try {
+          const bodyBuf = await readBodyBuffer(request, MAX_LOCAL_ADAPT_JSON_BYTES)
+          let outboundBuf = bodyBuf
+          try {
+            const parsed = JSON.parse(bodyBuf.toString('utf8'))
+            if (parsed?.type === 'client-request' && parsed.method === 'session/page') {
+              outboundBuf = Buffer.from(JSON.stringify({ ...parsed, method: 'session/events' }), 'utf8')
+            }
+          } catch { /* forward raw body */ }
+          await proxyToUpstreamWithBridge(request, response, outboundBuf, { overridePath: '/api/session/events' + url.search })
+          return
+        } catch (err) {
+          response.writeHead(err instanceof RangeError ? 413 : 400, { 'Cache-Control': 'no-store' })
+          response.end()
+          return
+        }
+      }
+      if (request.method === 'POST' && url.pathname.startsWith('/api/')) {
+        let endpoint = ''
+        try { endpoint = decodeURIComponent(url.pathname.slice('/api/'.length)) } catch { endpoint = '' }
+        if (WORKSPACE_FILE_HTTP_ENDPOINTS.has(endpoint) && url.pathname === `/api/${endpoint}`) {
+          try {
+            const bodyBuf = await readBodyBuffer(request, MAX_LOCAL_ADAPT_JSON_BYTES)
+            const outboundBuf = await adaptLocalWorkspaceFileRequestBody(endpoint, bodyBuf)
+            await proxyToUpstreamWithBridge(request, response, outboundBuf)
+            return
+          } catch (err) {
+            response.writeHead(err instanceof RangeError ? 413 : 400, { 'Cache-Control': 'no-store' })
+            response.end()
+            return
+          }
         }
       }
       await proxyToUpstreamWithBridge(request, response)

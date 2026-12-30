@@ -27,6 +27,38 @@ const DEFAULT_MAX_IDLE_LIVE_AGENTS = 4
 const DEFAULT_MIN_PRESSURE_IDLE_MS = 60_000
 const DEFAULT_COLD_CACHE_CAPACITY = 1
 const DEFAULT_COLD_IDLE_EVICT_MS = 3 * 60_000
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+function unwrapCordisTarget(service) {
+  let current = service
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth += 1) {
+    const raw = current[CORDIS_ORIGINAL]
+    if (!raw || raw === current) break
+    current = raw
+  }
+  return current
+}
+
+function wrapOwnMethod(service, key, buildWrapper) {
+  const target = unwrapCordisTarget(service)
+  if (!target || typeof target !== 'object') return () => {}
+  const hadOwn = Object.prototype.hasOwnProperty.call(target, key)
+  const prevDescriptor = hadOwn ? Object.getOwnPropertyDescriptor(target, key) : undefined
+  const original = target[key]
+  if (typeof original !== 'function') return () => {}
+  const wrapped = buildWrapper(original, target)
+  Object.defineProperty(target, key, {
+    configurable: true,
+    writable: true,
+    enumerable: prevDescriptor ? prevDescriptor.enumerable : false,
+    value: wrapped,
+  })
+  return () => {
+    if (Object.getOwnPropertyDescriptor(target, key)?.value !== wrapped) return
+    if (prevDescriptor) Object.defineProperty(target, key, prevDescriptor)
+    else delete target[key]
+  }
+}
 
 function positiveInt(value, fallback, min = 0) {
   return Number.isFinite(value) && value >= min ? Math.floor(value) : fallback
@@ -105,18 +137,17 @@ export function createSessionMemoryGuard(ctx, config = {}) {
   }
 
   const attachSessionController = controller => {
-    if (!controller || typeof controller !== 'object') return () => {}
-    const target = typeof controller.webController?.follow === 'function'
-      ? controller.webController
-      : typeof controller.follow === 'function'
-        ? controller
+    const rawController = unwrapCordisTarget(controller)
+    if (!rawController || typeof rawController !== 'object') return () => {}
+    const target = typeof rawController.webController?.follow === 'function'
+      ? unwrapCordisTarget(rawController.webController)
+      : typeof rawController.follow === 'function'
+        ? rawController
         : undefined
     if (!target) return () => {}
-    const original = target.follow
-    const bound = original.bind(target)
-    const wrapped = function (request, signal) {
+    const restore = wrapOwnMethod(target, 'follow', original => function (request, signal) {
       const sid = extractFollowSessionId(request)
-      if (!sid || signal?.aborted) return bound(request, signal)
+      if (!sid || signal?.aborted) return original.call(this, request, signal)
       let released = false
       const release = () => {
         if (released) return
@@ -133,7 +164,7 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       signal?.addEventListener?.('abort', onAbort, { once: true })
       let inner
       try {
-        inner = bound(request, signal)
+        inner = original.call(this, request, signal)
       } catch (error) {
         release()
         throw error
@@ -145,17 +176,17 @@ export function createSessionMemoryGuard(ctx, config = {}) {
           release()
         }
       })()
-    }
-    target.follow = wrapped
+    })
     return () => {
-      if (target.follow === wrapped) target.follow = original
+      restore()
       nativeFollowedSessions.clear()
     }
   }
 
   const attachFileUploads = fileUploads => {
-    if (!fileUploads || typeof fileUploads !== 'object') return () => {}
-    fileUploadsService = fileUploads
+    const rawUploads = unwrapCordisTarget(fileUploads)
+    if (!rawUploads || typeof rawUploads !== 'object') return () => {}
+    fileUploadsService = rawUploads
     const restorers = []
     const beginUpload = sid => {
       if (typeof sid !== 'string' || !sid) return () => {}
@@ -172,42 +203,27 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       }
     }
     for (const method of ['uploadStream', 'uploadImageStream']) {
-      const original = fileUploads[method]
-      if (typeof original !== 'function') continue
-      const bound = original.bind(fileUploads)
-      const wrapped = async function (request, ...rest) {
+      restorers.push(wrapOwnMethod(rawUploads, method, original => async function (request, ...rest) {
         const end = beginUpload(request?.sessionId)
         try {
-          return await bound(request, ...rest)
+          return await original.call(this, request, ...rest)
         } finally {
           end()
         }
-      }
-      fileUploads[method] = wrapped
-      restorers.push(() => {
-        if (fileUploads[method] === wrapped) fileUploads[method] = original
-      })
+      }))
     }
-    if (typeof fileUploads.upload === 'function') {
-      const original = fileUploads.upload
-      const bound = original.bind(fileUploads)
-      const wrapped = async function (agent, ...rest) {
-        const end = beginUpload(agent?.id)
-        try {
-          return await bound(agent, ...rest)
-        } finally {
-          end()
-        }
+    restorers.push(wrapOwnMethod(rawUploads, 'upload', original => async function (agent, ...rest) {
+      const end = beginUpload(agent?.id)
+      try {
+        return await original.call(this, agent, ...rest)
+      } finally {
+        end()
       }
-      fileUploads.upload = wrapped
-      restorers.push(() => {
-        if (fileUploads.upload === wrapped) fileUploads.upload = original
-      })
-    }
+    }))
     return () => {
       for (const restore of restorers.reverse()) restore()
       activeUploads.clear()
-      if (fileUploadsService === fileUploads) fileUploadsService = undefined
+      if (fileUploadsService === rawUploads) fileUploadsService = undefined
     }
   }
 
@@ -222,38 +238,33 @@ export function createSessionMemoryGuard(ctx, config = {}) {
   }
 
   const attachAgents = agents => {
-    if (!agents || typeof agents !== 'object') return () => {}
-    agentsService = agents
+    const rawAgents = unwrapCordisTarget(agents)
+    if (!rawAgents || typeof rawAgents !== 'object') return () => {}
+    agentsService = rawAgents
     const restorers = []
     for (const method of ['create', 'resume', 'createFromData']) {
-      const original = agents[method]
-      if (typeof original !== 'function') continue
-      const bound = original.bind(agents)
-      const wrapped = async function (...args) {
-        const result = await bound(...args)
+      restorers.push(wrapOwnMethod(rawAgents, method, original => async function (...args) {
+        const result = await original.apply(this, args)
         if (result && result.agent && typeof result.agent.id === 'string' && typeof result.dispose === 'function') {
           const ts = now()
           handles.set(result.agent.id, { dispose: result.dispose, createdAt: ts, lastActivityAt: ts })
         }
         return result
-      }
-      agents[method] = wrapped
-      restorers.push(() => {
-        if (agents[method] === wrapped) agents[method] = original
-      })
+      }))
     }
     return () => {
       for (const restore of restorers.reverse()) restore()
-      if (agentsService === agents) agentsService = undefined
+      if (agentsService === rawAgents) agentsService = undefined
     }
   }
 
   const attachSessionQuery = query => {
-    if (!query || typeof query !== 'object') return () => {}
-    sessionQueryService = query
-    const obs = query._observations
+    const rawQuery = unwrapCordisTarget(query)
+    if (!rawQuery || typeof rawQuery !== 'object') return () => {}
+    sessionQueryService = rawQuery
+    const obs = unwrapCordisTarget(rawQuery._observations)
     if (!obs || typeof obs !== 'object') {
-      return () => { if (sessionQueryService === query) sessionQueryService = undefined }
+      return () => { if (sessionQueryService === rawQuery) sessionQueryService = undefined }
     }
     const restorers = []
     if (typeof obs.cacheCapacity === 'number' && obs.cacheCapacity > coldCacheCapacity) {
@@ -266,23 +277,15 @@ export function createSessionMemoryGuard(ctx, config = {}) {
         if (obs.cacheCapacity === coldCacheCapacity) obs.cacheCapacity = originalCap
       })
     }
-    if (typeof obs.read === 'function') {
-      const originalRead = obs.read
-      const boundRead = originalRead.bind(obs)
-      const wrappedRead = async function (sessionId, options) {
-        if (typeof sessionId === 'string' && sessionId) coldLastTouched.set(sessionId, now())
-        const res = await boundRead(sessionId, options)
-        if (typeof sessionId === 'string' && sessionId) coldLastTouched.set(sessionId, now())
-        return res
-      }
-      obs.read = wrappedRead
-      restorers.push(() => {
-        if (obs.read === wrappedRead) obs.read = originalRead
-      })
-    }
+    restorers.push(wrapOwnMethod(obs, 'read', originalRead => async function (sessionId, options) {
+      if (typeof sessionId === 'string' && sessionId) coldLastTouched.set(sessionId, now())
+      const res = await originalRead.call(this, sessionId, options)
+      if (typeof sessionId === 'string' && sessionId) coldLastTouched.set(sessionId, now())
+      return res
+    }))
     return () => {
       for (const restore of restorers.reverse()) restore()
-      if (sessionQueryService === query) sessionQueryService = undefined
+      if (sessionQueryService === rawQuery) sessionQueryService = undefined
     }
   }
 
