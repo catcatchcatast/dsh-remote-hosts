@@ -54,7 +54,7 @@ export function mergeTargets(seed, ui, removed = []) {
 }
 
 export const DEFAULT_STANDARD_GATEWAY_HOST = '127.0.0.1'
-export const DEFAULT_STANDARD_GATEWAY_PORT = 58942
+export const DEFAULT_STANDARD_GATEWAY_PORT = 28942
 
 export function normalizeStandardGatewayState(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined

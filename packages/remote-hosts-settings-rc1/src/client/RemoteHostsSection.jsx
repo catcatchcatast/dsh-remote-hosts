@@ -298,7 +298,7 @@ function defaultGatewayHost(gateway) {
 }
 
 function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
-  const defaultPort = gateway?.defaultPort ?? 58942
+  const defaultPort = gateway?.defaultPort ?? 28942
   const [form, setForm] = useState(() => ({
     enabled: gateway?.enabled === true,
     host: defaultGatewayHost(gateway),
@@ -467,6 +467,9 @@ function StandardGatewayCard({ gateway, t, busy, onSave, onCreatePairingQr }) {
           </button>
         )}
       </div>
+      {Number.isInteger(Number(form.port)) && Number(form.port) >= 49152 && Number(form.port) <= 65535 && (
+        <p style={{ ...muted, color: 'var(--dsw-alias-warning, #d97706)' }}>{t('gatewayPortDynamicRangeWarn')}</p>
+      )}
       <div style={row}>
         <button
           type="button"

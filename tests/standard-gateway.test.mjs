@@ -15,6 +15,7 @@ import {
   createStandardGateway,
   createStandardGatewayController,
   resolveStandardGatewayConfig,
+  classifyGatewayListenError,
   DEFAULT_STANDARD_GATEWAY_HOST,
   DEFAULT_STANDARD_GATEWAY_PORT,
   encodeCompositeId,
@@ -25,6 +26,9 @@ import {
   resolveSessionHostIdentity,
 } from '../packages/browser-host-hub-rc1/src/index.js'
 import { createDispatcher } from '../packages/remote-hosts/lib/modules/remote-hosts-settings-rc1/dispatch.js'
+import { publicErrorCode } from '../packages/remote-hosts/lib/modules/remote-hosts-settings-rc1/public.js'
+import { loadUiState } from '../packages/remote-hosts/lib/modules/remote-hosts-settings-rc1/store.js'
+import { writeFileSync } from 'node:fs'
 import { sessionModelHost } from '../packages/runtime-interface/src/client/model-catalog.js'
 import { hasRemoteIdentity, workspaceHostSelector, sessionHostSelector } from '../packages/runtime-interface/src/client/workspace-host-labels.js'
 
@@ -382,11 +386,11 @@ async function reserveFreePort() {
   return port
 }
 
-test('standard gateway default port 58942, hot rebind, port-occupied rollback, and settings UI persistence', async () => {
+test('standard gateway default port 28942, hot rebind, port-occupied rollback, and settings UI persistence', async () => {
   assert.equal(DEFAULT_STANDARD_GATEWAY_HOST, '127.0.0.1')
-  assert.equal(DEFAULT_STANDARD_GATEWAY_PORT, 58942)
+  assert.equal(DEFAULT_STANDARD_GATEWAY_PORT, 28942)
   assert.equal(resolveStandardGatewayConfig({}, {}), undefined)
-  assert.deepEqual(resolveStandardGatewayConfig({ enabled: true }, {}), { enabled: true, host: '127.0.0.1', port: 58942, tagRemoteWorkspaces: true })
+  assert.deepEqual(resolveStandardGatewayConfig({ enabled: true }, {}), { enabled: true, host: '127.0.0.1', port: 28942, tagRemoteWorkspaces: true })
 
   const upstream = await startMockUpstream()
   const perHost = new Map([
@@ -437,7 +441,7 @@ test('standard gateway default port 58942, hot rebind, port-occupied rollback, a
     assert.equal(initial.ok, true)
     assert.equal(initial.value.standardGateway.available, true)
     assert.equal(initial.value.standardGateway.enabled, false)
-    assert.equal(initial.value.standardGateway.port, 58942)
+    assert.equal(initial.value.standardGateway.port, 28942)
     assert.equal(initial.value.standardGateway.state, 'stopped')
 
     // Invalid port & webPort conflict rejected cleanly
@@ -1518,6 +1522,171 @@ test('LOAD157q: updateStandardGateway auto-provisions cert/firewall, cleans resi
     const withoutTs = await makeFresh(async () => ({ running: false, tailscaleIp: '', dnsName: '', certDomains: [], hostName: '' }))('status')
     assert.equal(withoutTs.ok, true)
     assert.equal(withoutTs.value.standardGateway.host, '127.0.0.1')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('classifyGatewayListenError distinguishes Windows EACCES reserved ports and startup hydration preserves desired intent', async () => {
+  // 1. EACCES classification on Windows (>=1024) vs non-Windows / privileged (<1024), including wrapped error.cause
+  const eaccesWin = Object.assign(new Error('listen EACCES: permission denied 100.108.189.28:58942'), { code: 'EACCES', port: 58942 })
+  assert.equal(classifyGatewayListenError(eaccesWin, { port: 58942, platform: 'win32' }), 'GATEWAY_PORT_RESERVED')
+  assert.equal(classifyGatewayListenError(new Error('wrapped', { cause: eaccesWin }), { port: 58942, platform: 'win32' }), 'GATEWAY_PORT_RESERVED')
+  assert.equal(classifyGatewayListenError(eaccesWin, { port: 58942, platform: 'linux' }), 'GATEWAY_PORT_PERMISSION_DENIED')
+  assert.equal(classifyGatewayListenError(Object.assign(new Error('listen EACCES'), { code: 'EACCES' }), { port: 443, platform: 'win32' }), 'GATEWAY_PORT_PERMISSION_DENIED')
+  assert.equal(publicErrorCode(new Error('GATEWAY_PORT_RESERVED')), 'GATEWAY_PORT_RESERVED')
+  assert.equal(publicErrorCode(new Error('GATEWAY_PORT_PERMISSION_DENIED')), 'GATEWAY_PORT_PERMISSION_DENIED')
+
+  // 2. Legacy targets.json with explicit port 58942 is preserved; startup hydration failure keeps desired.enabled=true & port=58942
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-gw-eacces-'))
+  const storeFile = join(dir, 'targets.json')
+  try {
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      targets: [],
+      removed: [],
+      standardGateway: { enabled: true, host: '100.108.189.28', port: 58942, tagRemoteWorkspaces: true },
+    }))
+    const loaded = await loadUiState(storeFile)
+    assert.equal(loaded.standardGateway.port, 58942)
+    assert.equal(loaded.standardGateway.enabled, true)
+
+    const perHost = new Map([['local', { label: 'Local', async call() { return { ok: true, value: {} } }, async *open() {} }]])
+    const hub = new BrowserHostHub({ perHost, selectedHost: 'local', browserVersion: '0.4.0-rc.2' })
+    const ctrl = createStandardGatewayController({ authorizeRequest: () => undefined }, hub, {
+      upstreamOrigin: 'http://127.0.0.1:53579',
+      perHost,
+      handleBffRequest,
+      allowlist: new Set(HOST_RPC_ALLOWLIST),
+      isCompositeId,
+      decodeCompositeId,
+      officialWebServerTransport: async () => {
+        const err = Object.assign(new Error('listen EACCES: permission denied 100.108.189.28:58942'), { code: 'EACCES' })
+        throw err
+      },
+    })
+    const dispatcher = createDispatcher({
+      seedTargets: [],
+      webPort: 53579,
+      storeFile,
+      control: { snapshot: () => ({ local: { state: 'connected', lastError: null }, remotes: {} }), async hydrate() {} },
+      standardGatewayControl: () => ctrl,
+      detectTailscale: async () => ({ running: true, tailscaleIp: '100.108.189.28', dnsName: 'win.tail.ts.net', certDomains: ['win.tail.ts.net'], hostName: 'win' }),
+    })
+    await dispatcher.boot()
+    const st = await dispatcher('status', { skipTailscale: true })
+    assert.equal(st.ok, true)
+    assert.equal(st.value.standardGateway.enabled, true)
+    assert.equal(st.value.standardGateway.host, '100.108.189.28')
+    assert.equal(st.value.standardGateway.port, 58942)
+    assert.equal(st.value.standardGateway.defaultPort, 28942)
+    assert.equal(st.value.standardGateway.state, 'error')
+    assert.equal(st.value.standardGateway.boundPort, null)
+    assert.equal(
+      st.value.standardGateway.lastError,
+      process.platform === 'win32' ? 'GATEWAY_PORT_RESERVED' : 'GATEWAY_PORT_PERMISSION_DENIED',
+    )
+    await ctrl.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('startup hydration auto-retries GATEWAY_HOST_INVALID once Tailscale NIC IP becomes available, and cancels cleanly on dispose', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-gw-boot-retry-'))
+  const storeFile = join(dir, 'targets.json')
+  try {
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      targets: [],
+      removed: [],
+      standardGateway: { enabled: true, host: '100.64.39.114', port: 28942, tagRemoteWorkspaces: true },
+    }))
+    let nicReady = false
+    let listenAttempts = 0
+    const perHost = new Map([['local', { label: 'Local', async call() { return { ok: true, value: {} } }, async *open() {} }]])
+    const hub = new BrowserHostHub({ perHost, selectedHost: 'local', browserVersion: '0.4.0-rc.2' })
+    const ctrl = createStandardGatewayController({ authorizeRequest: () => undefined }, hub, {
+      upstreamOrigin: 'http://127.0.0.1:53579',
+      perHost,
+      handleBffRequest,
+      allowlist: new Set(HOST_RPC_ALLOWLIST),
+      isCompositeId,
+      decodeCompositeId,
+      officialWebServerTransport: async ({ host, port }) => {
+        listenAttempts += 1
+        if (!nicReady) {
+          throw Object.assign(new Error(`listen EADDRNOTAVAIL: address not available ${host}:${port}`), { code: 'EADDRNOTAVAIL' })
+        }
+        return {
+          address: () => ({ address: host, port, family: 'IPv4' }),
+          close: async () => {},
+        }
+      },
+    })
+    const dispatcher = createDispatcher({
+      seedTargets: [],
+      webPort: 53579,
+      storeFile,
+      control: { snapshot: () => ({ local: { state: 'connected', lastError: null }, remotes: {} }), async hydrate() {} },
+      standardGatewayControl: () => ctrl,
+      getLocalAddresses: () => new Set(nicReady ? ['127.0.0.1', '100.64.39.114'] : ['127.0.0.1']),
+      gatewayBootRetryDelaysMs: [15, 15, 15, 15, 15, 15],
+    })
+    await dispatcher.boot()
+    assert.equal(listenAttempts, 1)
+    assert.equal(ctrl.snapshot().state, 'error')
+    assert.equal(ctrl.snapshot().enabled, true)
+    assert.equal(ctrl.snapshot().lastError, 'GATEWAY_HOST_INVALID')
+
+    // While NIC IP is absent, retry ticks do not spam listen()
+    await new Promise(r => setTimeout(r, 35))
+    assert.equal(listenAttempts, 1)
+
+    // Once Tailscale NIC brings up 100.64.39.114, next tick automatically binds & clears lastError
+    nicReady = true
+    const deadline = Date.now() + 500
+    while (ctrl.snapshot().state !== 'listening' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 15))
+    }
+    assert.equal(listenAttempts, 2)
+    assert.equal(ctrl.snapshot().state, 'listening')
+    assert.equal(ctrl.snapshot().boundHost, '100.64.39.114')
+    assert.equal(ctrl.snapshot().boundPort, 28942)
+    assert.equal(ctrl.snapshot().lastError, null)
+
+    // Verify dispose() cancels pending retry timer cleanly without extra listen calls
+    let cancelAttempts = 0
+    const ctrl2 = createStandardGatewayController({ authorizeRequest: () => undefined }, hub, {
+      upstreamOrigin: 'http://127.0.0.1:53579',
+      perHost,
+      handleBffRequest,
+      allowlist: new Set(HOST_RPC_ALLOWLIST),
+      isCompositeId,
+      decodeCompositeId,
+      officialWebServerTransport: async ({ host, port }) => {
+        cancelAttempts += 1
+        throw Object.assign(new Error(`listen EADDRNOTAVAIL ${host}:${port}`), { code: 'EADDRNOTAVAIL' })
+      },
+    })
+    const dispatcher2 = createDispatcher({
+      seedTargets: [],
+      webPort: 53579,
+      storeFile,
+      control: { snapshot: () => ({ local: { state: 'connected', lastError: null }, remotes: {} }), async hydrate() {} },
+      standardGatewayControl: () => ctrl2,
+      getLocalAddresses: () => new Set(['127.0.0.1', '100.64.39.114']),
+      gatewayBootRetryDelaysMs: [25, 25],
+    })
+    await dispatcher2.boot()
+    assert.equal(cancelAttempts, 1)
+    dispatcher2.dispose()
+    await new Promise(r => setTimeout(r, 60))
+    assert.equal(cancelAttempts, 1)
+
+    dispatcher.dispose()
+    await ctrl.dispose()
+    await ctrl2.dispose()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

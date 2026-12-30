@@ -21,6 +21,10 @@ import {
 } from './gateway-provision.js'
 
 export const CHANNEL = '/remote-hosts'
+const DEFAULT_GATEWAY_BOOT_RETRY_DELAYS_MS = Object.freeze([
+  3000, 5000, 5000, 10000, 10000, 15000, 15000,
+  30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000,
+])
 
 function requireHostId(payload) {
   const hostId = payload?.hostId
@@ -220,6 +224,7 @@ export function createDispatcher(deps) {
     reconcileFirewall = reconcileGatewayFirewall,
     selfTestGateway = selfTestGatewayHttps,
     getLocalAddresses = localInterfaceAddresses,
+    gatewayBootRetryDelaysMs = DEFAULT_GATEWAY_BOOT_RETRY_DELAYS_MS,
     redeemPairing = defaultRedeemPairing,
     loadState = loadUiState,
     saveState = saveUiState,
@@ -487,6 +492,7 @@ export function createDispatcher(deps) {
 
   async function updateStandardGateway(payload, signal) {
     signal?.throwIfAborted()
+    cancelGatewayBootRetry()
     const ctrl = typeof standardGatewayControl === 'function' ? standardGatewayControl() : standardGatewayControl
     if (!ctrl || typeof ctrl.applyConfig !== 'function') throw new Error('GATEWAY_UNAVAILABLE')
     const state = await readState()
@@ -707,6 +713,62 @@ export function createDispatcher(deps) {
     }
   }
   let gatewayHydrated = false
+  let gatewayRetryTimer = null
+  let gatewayRetryGen = 0
+  let disposed = false
+
+  function cancelGatewayBootRetry() {
+    gatewayRetryGen += 1
+    if (gatewayRetryTimer !== null) {
+      clearTimeout(gatewayRetryTimer)
+      gatewayRetryTimer = null
+    }
+  }
+
+  function isLocalAddressReady(host) {
+    const trimmed = typeof host === 'string' ? host.trim() : ''
+    if (!trimmed || trimmed === '0.0.0.0' || trimmed === '::') return true
+    if (isIP(trimmed) === 0) return true
+    try {
+      const addrs = getLocalAddresses()
+      if (addrs instanceof Set) return addrs.size === 0 || addrs.has(trimmed)
+      if (Array.isArray(addrs)) return addrs.length === 0 || addrs.includes(trimmed)
+    } catch { /* fall through and let applyConfig probe */ }
+    return true
+  }
+
+  function scheduleGatewayBootRetry(targetConfig, attempt = 0) {
+    if (disposed || !targetConfig || targetConfig.enabled !== true) return
+    const delays = Array.isArray(gatewayBootRetryDelaysMs) ? gatewayBootRetryDelaysMs : DEFAULT_GATEWAY_BOOT_RETRY_DELAYS_MS
+    if (attempt >= delays.length) return
+    cancelGatewayBootRetry()
+    const gen = gatewayRetryGen
+    const delayMs = Math.max(1, Number(delays[attempt]) || 3000)
+    gatewayRetryTimer = setTimeout(() => {
+      gatewayRetryTimer = null
+      if (disposed || gen !== gatewayRetryGen) return
+      void (async () => {
+        const ctrl = typeof standardGatewayControl === 'function' ? standardGatewayControl() : standardGatewayControl
+        if (!ctrl || typeof ctrl.applyConfig !== 'function') return
+        const snap = ctrl.snapshot?.()
+        if (snap?.envManaged === true || snap?.state === 'listening') return
+        if (!isLocalAddressReady(targetConfig.host)) {
+          scheduleGatewayBootRetry(targetConfig, attempt + 1)
+          return
+        }
+        try {
+          await ctrl.applyConfig(targetConfig, { preserveDesiredOnFailure: true })
+        } catch (error) {
+          if (disposed || gen !== gatewayRetryGen) return
+          if (publicErrorCode(error) === 'GATEWAY_HOST_INVALID') {
+            scheduleGatewayBootRetry(targetConfig, attempt + 1)
+          }
+        }
+      })()
+    }, delayMs)
+    gatewayRetryTimer.unref?.()
+  }
+
   async function hydrateStandardGateway() {
     if (gatewayHydrated) return
     const ctrl = typeof standardGatewayControl === 'function' ? standardGatewayControl() : standardGatewayControl
@@ -714,10 +776,20 @@ export function createDispatcher(deps) {
     gatewayHydrated = true
     const state = await readState()
     if (state.standardGateway && ctrl.snapshot?.()?.envManaged !== true) {
-      try { await ctrl.applyConfig(state.standardGateway) } catch { /* surface error via snapshot */ }
+      try {
+        await ctrl.applyConfig(state.standardGateway, { preserveDesiredOnFailure: true })
+      } catch (error) {
+        if (state.standardGateway.enabled === true && publicErrorCode(error) === 'GATEWAY_HOST_INVALID') {
+          scheduleGatewayBootRetry(state.standardGateway, 0)
+        }
+      }
     }
   }
   dispatch.hydrateStandardGateway = hydrateStandardGateway
+  dispatch.dispose = () => {
+    disposed = true
+    cancelGatewayBootRetry()
+  }
   dispatch.boot = async () => {
     const state = await readState()
     await control.hydrate(mergeTargets(seedTargets, state.targets, state.removed))

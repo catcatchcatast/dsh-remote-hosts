@@ -60,6 +60,7 @@ export function apply(ctx) {
       dispatch: ({ method, params, signal }) => dispatch(method, params, signal),
     })
     return () => {
+      try { dispatch.dispose?.() } catch { /* ignore */ }
       try { typeof stopGatewayWatch === 'function' ? stopGatewayWatch() : stopGatewayWatch?.dispose?.() } catch { /* ignore */ }
       stopRpc?.()
     }

@@ -24,7 +24,7 @@ import {
 
 export const OFFICIAL_REMOTE_MUX_PATH = '/api/remote.mux'
 export const DEFAULT_STANDARD_GATEWAY_HOST = '127.0.0.1'
-export const DEFAULT_STANDARD_GATEWAY_PORT = 58942
+export const DEFAULT_STANDARD_GATEWAY_PORT = 28942
 export const GATEWAY_SCOPE_HEADER = 'x-dsh-gateway-scope'
 
 const DEFAULT_GATEWAY_HOST = DEFAULT_STANDARD_GATEWAY_HOST
@@ -1030,11 +1030,21 @@ export function createStandardGateway(options = {}) {
   }
 }
 
-function classifyGatewayListenError(error) {
-  const code = typeof error?.code === 'string' ? error.code : ''
-  if (code === 'EADDRINUSE') return 'GATEWAY_PORT_OCCUPIED'
+export function classifyGatewayListenError(error, { port, platform = process.platform } = {}) {
+  const code = typeof error?.code === 'string'
+    ? error.code
+    : (typeof error?.cause?.code === 'string' ? error.cause.code : '')
+  const msg = typeof error?.message === 'string' ? error.message : ''
+  if (code === 'EADDRINUSE' || /\bEADDRINUSE\b/.test(msg)) return 'GATEWAY_PORT_OCCUPIED'
+  if (code === 'EACCES' || /\bEACCES\b/.test(msg)) {
+    const numericPort = Number(port ?? error?.port ?? error?.cause?.port)
+    if (platform === 'win32' && Number.isInteger(numericPort) && numericPort >= 1024) {
+      return 'GATEWAY_PORT_RESERVED'
+    }
+    return 'GATEWAY_PORT_PERMISSION_DENIED'
+  }
   if (code === 'EADDRNOTAVAIL' || code === 'EINVAL' || code === 'ENOTFOUND') return 'GATEWAY_HOST_INVALID'
-  if (typeof error?.message === 'string' && error.message.startsWith('GATEWAY_TLS_')) return error.message
+  if (msg.startsWith('GATEWAY_TLS_')) return msg
   return 'GATEWAY_LISTEN_FAILED'
 }
 
@@ -1105,7 +1115,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
     state = 'stopped'
   }
 
-  async function applyInternal(next, { allowZeroPort = false, forceRebind = false } = {}) {
+  async function applyInternal(next, { allowZeroPort = false, forceRebind = false, preserveDesiredOnFailure = false } = {}) {
     if (disposed) throw new Error('GATEWAY_UNAVAILABLE')
     const enabled = next?.enabled === true
     const host = validateStandardGatewayHost(next?.host ?? desired.host ?? DEFAULT_STANDARD_GATEWAY_HOST)
@@ -1197,7 +1207,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
       return snapshot()
     } catch (error) {
       try { await candidate?.close() } catch {}
-      const code = classifyGatewayListenError(error)
+      const code = classifyGatewayListenError(error, { port })
       if (!samePortRebind && previous) {
         active = previous
         state = previousState.state
@@ -1208,6 +1218,9 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
         state = 'error'
         boundHost = null
         boundPort = null
+        if (preserveDesiredOnFailure) {
+          desired = { enabled: true, host, port, tagRemoteWorkspaces, tlsCertFile, tlsKeyFile, requireTailscale, allowedNodes, authFile }
+        }
       }
       lastError = code
       throw new Error(code)
@@ -1222,7 +1235,7 @@ export function createStandardGatewayController(ctx, hub, options = {}) {
 
   let initialReady = Promise.resolve(snapshot())
   if (desired.enabled) {
-    initialReady = enqueue(() => applyInternal(desired, { allowZeroPort: desired.port === 0 })).catch(error => {
+    initialReady = enqueue(() => applyInternal(desired, { allowZeroPort: desired.port === 0, preserveDesiredOnFailure: true })).catch(error => {
       console.warn(`[dsh-remote-hosts] standard-gateway listen failed on ${desired.host}:${desired.port}: ${error?.message ?? error}`)
       return snapshot()
     })
