@@ -2814,6 +2814,7 @@ export class BrowserHostHub {
         return success(this.#officeGeneration)
       } catch (error) { return failure(error) }
     }
+    if (endpoint === 'session/search') return this.#aggregateSearchUnary(payload, callSignal)
     if (AGGREGATE_UNARY.has(endpoint)) return this.#aggregateCall(endpoint, payload, callSignal)
     let hostId
     try { hostId = this.#selectHost(endpoint, payload) } catch (error) { return failure(error) }
@@ -3849,6 +3850,160 @@ export class BrowserHostHub {
       queue.close()
       await Promise.allSettled(running)
     }
+  }
+
+  async #aggregateSearchUnary(payload, signal) {
+    const entries = this.#entries()
+    if (entries.length === 0) return failure(new BrowserHostHubError('browser-host-hub-rc1/host-unavailable', 'No Host carrier is configured'))
+    const rawRequest = requestOf(payload) ?? (isRecord(payload?.args) ? payload.args : {})
+    const baseRequest = isRecord(rawRequest) ? rawRequest : {}
+    const query = typeof baseRequest.query === 'string' ? baseRequest.query.trim() : ''
+    if (!query) return success({ items: [], hasMore: false })
+
+    const limit = Number.isInteger(baseRequest.limit) && baseRequest.limit > 0 ? baseRequest.limit : undefined
+    const seenList = Array.isArray(baseRequest.seen) ? baseRequest.seen : undefined
+    const seenForHost = hostId => {
+      if (!seenList) return undefined
+      const scoped = []
+      for (const value of seenList) {
+        if (typeof value !== 'string' || !value) continue
+        if (!value.startsWith('rh1.') && !value.includes('__') && !value.includes('@')) {
+          if (hostId === 'local') scoped.push(value)
+          continue
+        }
+        try {
+          const decoded = this.#codec.decodeCompositeId(value)
+          if (decoded.hostId === hostId) scoped.push(decoded.rawId)
+        } catch {}
+      }
+      return scoped
+    }
+
+    const isNotFoundResult = res => {
+      if (!res || res.ok === true) return false
+      const err = res.error
+      const text = `${err?.code ?? ''} ${err?.message ?? ''}`
+      return /404|not[_ -]?found|unknown method|unsupported/i.test(text)
+    }
+
+    const normalizeSearchItem = (hostId, item) => {
+      if (!isRecord(item) || typeof item.sessionId !== 'string') return null
+      return {
+        sessionId: this.#codec.encodeCompositeId(hostId, item.sessionId),
+        ...(typeof item.title === 'string' ? { title: item.title } : {}),
+        ...(typeof item.field === 'string' ? { field: item.field } : {}),
+        snippet: typeof item.snippet === 'string' ? item.snippet : (typeof item.title === 'string' ? item.title : ''),
+        ...(Array.isArray(item.highlights) ? { highlights: item.highlights } : {}),
+      }
+    }
+
+    const hostTimeoutMs = Math.max(this.#aggregateHostTimeoutMs * 2, 5_000)
+    const runViaStream = async (entry, hostRequest, hostSignal) => {
+      const items = []
+      let hasMore = false
+      const source = await entry.carrier.open(
+        'session/searchStream',
+        { args: { request: hostRequest } },
+        hostSignal,
+        { diagnosticOwner: 'consumer' },
+      )
+      for await (const raw of source) {
+        if (hostSignal.aborted) break
+        if (raw?.type === 'matches' && Array.isArray(raw.items)) {
+          for (const item of raw.items) {
+            const normalized = normalizeSearchItem(entry.hostId, item)
+            if (normalized) items.push(normalized)
+          }
+        } else if (raw?.type === 'done') {
+          if (raw.hasMore === true) hasMore = true
+        }
+      }
+      return { ok: true, value: { items, hasMore } }
+    }
+
+    const runViaLegacy = async (entry, hostRequest, hostSignal) => {
+      const legacyReq = {
+        args: {
+          request: {
+            query,
+            ...(hostRequest.archived !== undefined ? { archived: hostRequest.archived } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          },
+        },
+      }
+      const res = resultOfCarrier(await entry.carrier.call('session/search', legacyReq, hostSignal))
+      if (res.ok !== true) return res
+      const rawItems = Array.isArray(res.value?.items) ? res.value.items : []
+      const seenSet = new Set(hostRequest.seen ?? [])
+      const items = []
+      for (const item of rawItems) {
+        if (!isRecord(item) || typeof item.sessionId !== 'string' || seenSet.has(item.sessionId)) continue
+        const normalized = normalizeSearchItem(entry.hostId, item)
+        if (normalized) items.push(normalized)
+      }
+      return { ok: true, value: { items, hasMore: res.value?.hasMore === true } }
+    }
+
+    const results = await Promise.all(entries.map(async entry => {
+      const hostController = new AbortController()
+      const onOuterAbort = () => hostController.abort(signal.reason)
+      if (signal.aborted) return failure(signal.reason ?? new Error('aborted'))
+      signal.addEventListener('abort', onOuterAbort, { once: true })
+      const timer = setTimeout(() => hostController.abort(new Error('session/search host timeout')), hostTimeoutMs)
+      timer.unref?.()
+      try {
+        const hostSeen = seenForHost(entry.hostId)
+        const hostRequest = {
+          ...baseRequest,
+          query,
+          ...(hostSeen !== undefined ? { seen: hostSeen } : {}),
+        }
+        const canStream = typeof entry.carrier.open === 'function'
+        const preferStream = canStream && isWeb040RuntimeVersion(entry.carrier.upstreamVersion)
+        if (preferStream) {
+          return await runViaStream(entry, hostRequest, hostController.signal)
+        }
+        const legacyRes = await runViaLegacy(entry, hostRequest, hostController.signal)
+        if (legacyRes.ok !== true && canStream && isNotFoundResult(legacyRes)) {
+          return await runViaStream(entry, hostRequest, hostController.signal)
+        }
+        return legacyRes
+      } catch (error) {
+        if (!hostController.signal.aborted && typeof entry.carrier.open === 'function' && /404|not[_ -]?found/i.test(String(error?.message ?? ''))) {
+          try {
+            const hostSeen = seenForHost(entry.hostId)
+            const hostRequest = { ...baseRequest, query, ...(hostSeen !== undefined ? { seen: hostSeen } : {}) }
+            return await runViaStream(entry, hostRequest, hostController.signal)
+          } catch (streamErr) {
+            return failure(streamErr)
+          }
+        }
+        return failure(error)
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onOuterAbort)
+      }
+    }))
+
+    const successful = results.filter(res => res?.ok === true)
+    if (successful.length === 0) return mergeError(results)
+
+    const items = []
+    const seenIds = new Set()
+    let hasMore = false
+    for (const res of successful) {
+      if (res.value?.hasMore === true) hasMore = true
+      for (const item of res.value?.items ?? []) {
+        if (!item?.sessionId || seenIds.has(item.sessionId)) continue
+        seenIds.add(item.sessionId)
+        items.push(item)
+      }
+    }
+    if (limit !== undefined && items.length > limit) {
+      items.length = limit
+      hasMore = true
+    }
+    return success({ items, hasMore })
   }
 
   async *#aggregateSearchStream(payload, outerSignal) {

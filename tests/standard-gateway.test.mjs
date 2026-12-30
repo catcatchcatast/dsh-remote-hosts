@@ -1871,7 +1871,7 @@ test('standard-gateway security: Layer 4 single-flight + negative cache, host.de
     assert.equal(JSON.parse(upstream.receivedCalls[pageStart].body).method, 'session/events')
 
     const oversized = JSON.stringify({ type: 'client-request', rpcId: 'big', pad: 'x'.repeat(MAX_LOCAL_ADAPT_JSON_BYTES + 1024) })
-    for (const path of ['/api/host.describe', '/api/session/page', '/api/workspaceFiles/stat']) {
+    for (const path of ['/api/host.describe', '/api/session/page', '/api/session/search', '/api/workspaceFiles/stat']) {
       const bigRes = await fetch(`${baseUrl}${path}`, {
         method: 'POST',
         headers: localScopeHeaders,
@@ -1879,6 +1879,183 @@ test('standard-gateway security: Layer 4 single-flight + negative cache, host.de
       })
       assert.equal(bigRes.status, 413, `expected 413 Payload Too Large for oversized ${path}`)
     }
+  } finally {
+    await gateway.close()
+    await upstream.close()
+  }
+})
+
+test('session/search reverse compatibility: Hub aggregates 0.4.0 searchStream + 0.3.0 search + 404 fallback, and Layer 4 adapts local-scope POST /api/session/search', async () => {
+  const upstream = await startMockUpstream()
+  let localStreamCalls = 0
+  let fallbackSearchCalls = 0
+  let fallbackStreamCalls = 0
+
+  const perHost = new Map([
+    ['local', {
+      label: 'Laptop',
+      upstreamVersion: '0.4.0-rc.2',
+      getState: () => ({ phase: 'connected' }),
+      async call() { return { ok: false, error: { code: 'CARRIER_RESULT_HTTP_404', message: '404 not found' } } },
+      async *open(endpoint, payload) {
+        if (endpoint === 'session/searchStream') {
+          localStreamCalls += 1
+          assert.equal(payload.args.request.query, 'ecg')
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 's-loc-1', title: 'ECG Board', field: 'prompt', snippet: 'ecg schematic', highlights: [{ start: 0, end: 3 }] },
+              { sessionId: 's-loc-1', title: 'ECG Board', field: 'prompt', snippet: 'duplicate ignored', highlights: [] },
+            ],
+          }
+          yield { type: 'done', hasMore: true, available: true, complete: true }
+        }
+      },
+    }],
+    ['legacy', {
+      label: 'OldBox',
+      upstreamVersion: '0.3.0-rc.5',
+      getState: () => ({ phase: 'connected' }),
+      async call(endpoint) {
+        if (endpoint === 'session/search') {
+          return {
+            ok: true,
+            value: {
+              items: [{ sessionId: 's-old-1', title: 'Legacy ECG', snippet: 'old ecg hit' }],
+              hasMore: false,
+            },
+          }
+        }
+        return { ok: true, value: {} }
+      },
+      async *open() {},
+    }],
+    ['unversioned040', {
+      label: 'Unversioned040',
+      getState: () => ({ phase: 'connected' }),
+      async call(endpoint) {
+        if (endpoint === 'session/search') {
+          fallbackSearchCalls += 1
+          return { ok: false, error: { code: 'CARRIER_RESULT_HTTP_404', message: 'CARRIER_RESULT_HTTP_404' } }
+        }
+        return { ok: true, value: {} }
+      },
+      async *open(endpoint) {
+        if (endpoint === 'session/searchStream') {
+          fallbackStreamCalls += 1
+          yield {
+            type: 'matches',
+            items: [{ sessionId: 's-fb-1', title: 'Fallback Hit', field: 'title' }],
+          }
+          yield { type: 'done', hasMore: false, available: true, complete: true }
+        }
+      },
+    }],
+  ])
+
+  const hub = new BrowserHostHub({ perHost, upstreamVersion: '0.4.0-rc.2' })
+  const gateway = createStandardGateway({
+    hub,
+    perHost,
+    upstreamOrigin: upstream.origin,
+    authorizeRequest: req => (req.headers.cookie === VALID_COOKIE ? undefined : 401),
+    handleBffRequest,
+    allowlist: new Set(HOST_RPC_ALLOWLIST),
+    isCompositeId,
+    decodeCompositeId,
+    host: '127.0.0.1',
+    port: 0,
+    getLocalRuntimeVersion: () => '0.4.0-rc.2',
+  })
+  const addr = await gateway.listen()
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    // 1. Multi-host Standard Gateway Layer 6 POST /api/session/search (used by mobile/legacy clients)
+    const aggRes = await fetch(`${baseUrl}/api/session/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: VALID_COOKIE },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: 'srch-agg-1',
+        method: 'session/search',
+        payload: { args: { request: { query: ' ecg ' } } },
+      }),
+    })
+    assert.equal(aggRes.status, 200)
+    const aggJson = await aggRes.json()
+    assert.equal(aggJson.result.ok, true)
+    assert.equal(aggJson.result.value.hasMore, true)
+    assert.deepEqual(
+      aggJson.result.value.items.map(i => i.sessionId).sort(),
+      ['s-fb-1__unversioned040', 's-loc-1', 's-old-1__legacy'],
+    )
+    const fbHit = aggJson.result.value.items.find(i => i.sessionId === 's-fb-1__unversioned040')
+    assert.equal(fbHit.snippet, 'Fallback Hit')
+    assert.equal(fallbackSearchCalls, 1)
+    assert.equal(fallbackStreamCalls, 1)
+
+    // Limit slicing sets hasMore=true cleanly
+    const limRes = await fetch(`${baseUrl}/api/session/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: VALID_COOKIE },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: 'srch-lim-1',
+        method: 'session/search',
+        payload: { args: { query: 'ecg', limit: 2 } },
+      }),
+    })
+    const limJson = await limRes.json()
+    assert.equal(limJson.result.ok, true)
+    assert.equal(limJson.result.value.items.length, 2)
+    assert.equal(limJson.result.value.hasMore, true)
+
+    // 2. Local peer-scope Layer 4 POST /api/session/search adapts to localCarrier.open('session/searchStream')
+    const beforeLocalCalls = localStreamCalls
+    const localRes = await fetch(`${baseUrl}/api/session/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: VALID_COOKIE, 'X-DSH-Gateway-Scope': 'local' },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: 'srch-loc-1',
+        method: 'session/search',
+        payload: { args: { request: { query: 'ecg' } } },
+      }),
+    })
+    assert.equal(localRes.status, 200)
+    const localJson = await localRes.json()
+    assert.equal(localJson.rpcId, 'srch-loc-1')
+    assert.equal(localJson.result.ok, true)
+    assert.equal(localJson.result.value.hasMore, true)
+    assert.deepEqual(localJson.result.value.items.map(i => i.sessionId), ['s-loc-1'])
+    assert.equal(localStreamCalls, beforeLocalCalls + 1)
+
+    // Blank query short-circuits without opening a stream
+    const blankRes = await fetch(`${baseUrl}/api/session/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: VALID_COOKIE, 'X-DSH-Gateway-Scope': 'local' },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: 'srch-blank',
+        method: 'session/search',
+        payload: { args: { request: { query: '   ' } } },
+      }),
+    })
+    const blankJson = await blankRes.json()
+    assert.deepEqual(blankJson.result, { ok: true, value: { items: [], hasMore: false } })
+    assert.equal(localStreamCalls, beforeLocalCalls + 1)
+
+    // Malformed JSON on Layer 4 /api/session/search forwards buffered body cleanly (no hang)
+    const badStart = upstream.receivedCalls.length
+    const badRes = await fetch(`${baseUrl}/api/session/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: VALID_COOKIE, 'X-DSH-Gateway-Scope': 'local' },
+      body: '{bad-search-json',
+      signal: AbortSignal.timeout(2000),
+    })
+    assert.equal(badRes.status, 200)
+    assert.equal(upstream.receivedCalls[badStart].body, '{bad-search-json')
   } finally {
     await gateway.close()
     await upstream.close()

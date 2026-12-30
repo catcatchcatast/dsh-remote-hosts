@@ -961,6 +961,96 @@ export function createStandardGateway(options = {}) {
           return
         }
       }
+      if (request.method === 'POST' && url.pathname === '/api/session/search' && isWeb040RuntimeVersion(typeof resolveLocalVersion === 'function' ? resolveLocalVersion() : '')) {
+        let bodyBuf
+        try {
+          bodyBuf = await readBodyBuffer(request, MAX_LOCAL_ADAPT_JSON_BYTES)
+        } catch (err) {
+          response.writeHead(err instanceof RangeError ? 413 : 400, { 'Cache-Control': 'no-store' })
+          response.end()
+          return
+        }
+        let parsed
+        try { parsed = JSON.parse(bodyBuf.toString('utf8')) } catch { parsed = null }
+        const localCarrier = perHost?.get?.(LOCAL_HOST_ID)
+        if (parsed?.type === 'client-request' && typeof parsed?.rpcId === 'string' && typeof localCarrier?.open === 'function') {
+          const rawReq = isRecord(parsed?.payload?.args?.request)
+            ? parsed.payload.args.request
+            : (isRecord(parsed?.payload?.args) ? parsed.payload.args : {})
+          const query = typeof rawReq?.query === 'string' ? rawReq.query.trim() : ''
+          if (!query) {
+            sendJson(response, 200, {
+              type: 'server-response',
+              rpcId: parsed.rpcId,
+              result: { ok: true, value: { items: [], hasMore: false } },
+            })
+            return
+          }
+          const limit = Number.isInteger(rawReq.limit) && rawReq.limit > 0 ? rawReq.limit : undefined
+          const ac = new AbortController()
+          const onClose = () => ac.abort(new Error('client closed'))
+          request.on('aborted', onClose)
+          response.on('close', onClose)
+          const timer = setTimeout(() => ac.abort(new Error('session/search timeout')), 15_000)
+          timer.unref?.()
+          try {
+            const streamReq = { ...rawReq, query }
+            const source = await localCarrier.open(
+              'session/searchStream',
+              { args: { request: streamReq } },
+              ac.signal,
+              { diagnosticOwner: 'consumer' },
+            )
+            const items = []
+            const seenIds = new Set()
+            let hasMore = false
+            for await (const raw of source) {
+              if (ac.signal.aborted) break
+              if (raw?.type === 'matches' && Array.isArray(raw.items)) {
+                for (const item of raw.items) {
+                  if (!isRecord(item) || typeof item.sessionId !== 'string' || seenIds.has(item.sessionId)) continue
+                  seenIds.add(item.sessionId)
+                  items.push({
+                    sessionId: item.sessionId,
+                    ...(typeof item.title === 'string' ? { title: item.title } : {}),
+                    ...(typeof item.field === 'string' ? { field: item.field } : {}),
+                    snippet: typeof item.snippet === 'string' ? item.snippet : (typeof item.title === 'string' ? item.title : ''),
+                    ...(Array.isArray(item.highlights) ? { highlights: item.highlights } : {}),
+                  })
+                }
+              } else if (raw?.type === 'done' && raw.hasMore === true) {
+                hasMore = true
+              }
+            }
+            if (limit !== undefined && items.length > limit) {
+              items.length = limit
+              hasMore = true
+            }
+            if (!response.headersSent) {
+              sendJson(response, 200, {
+                type: 'server-response',
+                rpcId: parsed.rpcId,
+                result: { ok: true, value: { items, hasMore } },
+              })
+            }
+          } catch (err) {
+            if (!response.headersSent) {
+              sendJson(response, 200, {
+                type: 'server-response',
+                rpcId: parsed.rpcId,
+                result: { ok: false, error: { code: 'gateway/internal', message: String(err?.message ?? err) } },
+              })
+            }
+          } finally {
+            clearTimeout(timer)
+            request.off('aborted', onClose)
+            response.off('close', onClose)
+          }
+          return
+        }
+        await proxyToUpstreamWithBridge(request, response, bodyBuf)
+        return
+      }
       if (request.method === 'POST' && url.pathname.startsWith('/api/')) {
         let endpoint = ''
         try { endpoint = decodeURIComponent(url.pathname.slice('/api/'.length)) } catch { endpoint = '' }
