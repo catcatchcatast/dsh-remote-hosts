@@ -361,3 +361,86 @@ test('Bug #4 regression: session-memory-guard-rc1 unwraps Cordis service proxies
   assert.equal(Object.hasOwn(rawAgentsInstance, 'resume'), false)
   await ctrlFiber.dispose()
 })
+
+test('Bug #5 regression: session-memory-guard-rc1 accelerates idle heavy & cold eviction under V8 heap pressure while keeping active/followed sessions intact', async () => {
+  let clock = 2_000_000
+  const MB = 1048576
+  let heapUsed = 1200 * MB // 28.6% of 4192 MB Electron V8 cage (normal)
+  const heapLimit = 4192 * MB
+  const liveAgents = []
+  const followed = new Map()
+  const coldCache = new Map([['s-cold-old', { refs: 0 }]])
+  const logs = []
+
+  const agents = {
+    list: () => [...liveAgents],
+    async resume(id, seq = 2000, status = 'idle') {
+      const agent = { id, status, session: { id, seq } }
+      liveAgents.push(agent)
+      return {
+        agent,
+        async dispose() {
+          const idx = liveAgents.indexOf(agent)
+          if (idx >= 0) liveAgents.splice(idx, 1)
+        },
+      }
+    },
+  }
+  const sessionQuery = {
+    _observations: {
+      cacheCapacity: 5,
+      cache: coldCache,
+      async read(id) { return { id } },
+      evictPastCapacity() {},
+    },
+  }
+
+  const guard = createSessionMemoryGuard({ agents, sessionQuery }, {
+    now: () => clock,
+    disableTimer: true,
+    followedLocalSessions: followed,
+    memoryProbe: () => ({ rss: heapUsed + 200 * MB, heapUsed, heapLimit }),
+    log: line => logs.push(line),
+  })
+  const stop = guard.start()
+  try {
+    await agents.resume('s-heavy-1', 10_000, 'idle')
+    await agents.resume('s-light-1', 40, 'idle')
+    await agents.resume('s-followed', 10_000, 'idle')
+    await agents.resume('s-running', 10_000, 'running')
+    followed.set('s-followed', 1)
+
+    // Seed cold timestamp at t=0
+    await guard.sweep()
+    assert.equal(guard.stats().pressure, 'normal')
+    assert.equal(coldCache.has('s-cold-old'), true)
+
+    // 1) Normal pressure (29%): at t+25s nothing should be evicted yet
+    clock += 25_000
+    const rNormal = await guard.sweep()
+    assert.equal(rNormal.pressure, 'normal')
+    assert.deepEqual(rNormal.liveEvicted, [])
+    assert.deepEqual(rNormal.coldEvicted, [])
+
+    // 2) Elevated pressure (58% ~ 2.43 GB / 4192 MB): heavy idle >= 20s and cold >= 15s evict immediately!
+    heapUsed = 2430 * MB
+    const rElevated = await guard.sweep()
+    assert.equal(rElevated.pressure, 'elevated')
+    assert.deepEqual(rElevated.liveEvicted, ['s-heavy-1'])
+    assert.deepEqual(rElevated.coldEvicted, ['s-cold-old'])
+    assert.equal(liveAgents.some(a => a.id === 's-light-1'), true, 'light session kept under elevated pressure at 25s')
+    assert.equal(liveAgents.some(a => a.id === 's-followed'), true, 'followed heavy session protected')
+    assert.equal(liveAgents.some(a => a.id === 's-running'), true, 'running heavy session protected')
+
+    // 3) Critical pressure (70% ~ 2.93 GB / 4192 MB): remaining unfollowed idle agent past 10s evicts down to 0!
+    heapUsed = 2930 * MB
+    const rCritical = await guard.sweep()
+    assert.equal(rCritical.pressure, 'critical')
+    assert.deepEqual(rCritical.liveEvicted, ['s-light-1'])
+    assert.deepEqual(liveAgents.map(a => a.id).sort(), ['s-followed', 's-running'])
+    assert.equal(guard.stats().heapLimitMB, 4192)
+    assert.ok(logs.some(l => l.includes('pressure=elevated')), 'logs pressure level and heap usage')
+  } finally {
+    stop()
+  }
+})

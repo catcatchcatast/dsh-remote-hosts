@@ -12,6 +12,8 @@
  *      unpinned (`refs === 0`) cold entries once idle.
  */
 
+import v8 from 'node:v8'
+
 export const name = 'session-memory-guard-rc1'
 export const inject = []
 
@@ -19,15 +21,46 @@ export const FOLLOWED_LOCAL_SESSIONS_KEY = Symbol.for('dsh-remote-hosts.followed
 export const FOLLOWED_LOCAL_SESSION_LISTENERS_KEY = Symbol.for('dsh-remote-hosts.followedLocalSessionListeners')
 export const MEMORY_GUARD_KEY = Symbol.for('dsh-remote-hosts.memoryGuard')
 
-const DEFAULT_SWEEP_INTERVAL_MS = 60_000
+const DEFAULT_SWEEP_INTERVAL_MS = 15_000
 const DEFAULT_IDLE_EVICT_MS = 15 * 60_000
-const DEFAULT_HEAVY_IDLE_EVICT_MS = 5 * 60_000
+const DEFAULT_HEAVY_IDLE_EVICT_MS = 2 * 60_000
 const DEFAULT_HEAVY_EVENT_THRESHOLD = 500
-const DEFAULT_MAX_IDLE_LIVE_AGENTS = 4
-const DEFAULT_MIN_PRESSURE_IDLE_MS = 60_000
+const DEFAULT_MAX_IDLE_LIVE_AGENTS = 2
+const DEFAULT_MIN_PRESSURE_IDLE_MS = 30_000
 const DEFAULT_COLD_CACHE_CAPACITY = 1
 const DEFAULT_COLD_IDLE_EVICT_MS = 3 * 60_000
+// Electron 44 compiles V8 with 4 GB pointer-compression cage (~4192 MB hard limit).
+// When heapUsed climbs past these fractions of heap_size_limit, accelerate idle eviction
+// so giant unfollowed sessions release memory within seconds instead of waiting minutes.
+const DEFAULT_ELEVATED_HEAP_RATIO = 0.55
+const DEFAULT_CRITICAL_HEAP_RATIO = 0.65
+const DEFAULT_ELEVATED_HEAVY_IDLE_EVICT_MS = 20_000
+const DEFAULT_ELEVATED_IDLE_EVICT_MS = 60_000
+const DEFAULT_ELEVATED_MAX_IDLE_LIVE_AGENTS = 1
+const DEFAULT_ELEVATED_MIN_PRESSURE_IDLE_MS = 15_000
+const DEFAULT_ELEVATED_COLD_IDLE_EVICT_MS = 15_000
+const DEFAULT_CRITICAL_HEAVY_IDLE_EVICT_MS = 10_000
+const DEFAULT_CRITICAL_IDLE_EVICT_MS = 20_000
+const DEFAULT_CRITICAL_MAX_IDLE_LIVE_AGENTS = 0
+const DEFAULT_CRITICAL_MIN_PRESSURE_IDLE_MS = 10_000
+const DEFAULT_CRITICAL_COLD_IDLE_EVICT_MS = 5_000
 const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+
+function positiveRatio(value, fallback) {
+  return Number.isFinite(value) && value > 0 && value < 1 ? value : fallback
+}
+
+function defaultMemoryProbe() {
+  const mem = process.memoryUsage()
+  const stats = v8.getHeapStatistics()
+  return {
+    rss: mem.rss,
+    heapUsed: mem.heapUsed,
+    heapLimit: Number.isFinite(stats?.heap_size_limit) && stats.heap_size_limit > 0
+      ? stats.heap_size_limit
+      : 4096 * 1048576,
+  }
+}
 
 function unwrapCordisTarget(service) {
   let current = service
@@ -93,9 +126,36 @@ export function createSessionMemoryGuard(ctx, config = {}) {
   const minPressureIdleMs = positiveInt(config?.minPressureIdleMs, DEFAULT_MIN_PRESSURE_IDLE_MS, 0)
   const coldCacheCapacity = positiveInt(config?.coldCacheCapacity, DEFAULT_COLD_CACHE_CAPACITY, 1)
   const coldIdleEvictMs = positiveInt(config?.coldIdleEvictMs, DEFAULT_COLD_IDLE_EVICT_MS, 0)
+  const memoryProbe = typeof config?.memoryProbe === 'function' ? config.memoryProbe : defaultMemoryProbe
+  const elevatedHeapRatio = positiveRatio(config?.elevatedHeapRatio, DEFAULT_ELEVATED_HEAP_RATIO)
+  const criticalHeapRatio = Math.max(elevatedHeapRatio, positiveRatio(config?.criticalHeapRatio, DEFAULT_CRITICAL_HEAP_RATIO))
+  const elevatedHeavyIdleEvictMs = positiveInt(config?.elevatedHeavyIdleEvictMs, DEFAULT_ELEVATED_HEAVY_IDLE_EVICT_MS, 0)
+  const elevatedIdleEvictMs = positiveInt(config?.elevatedIdleEvictMs, DEFAULT_ELEVATED_IDLE_EVICT_MS, 0)
+  const elevatedMaxIdleLiveAgents = positiveInt(config?.elevatedMaxIdleLiveAgents, DEFAULT_ELEVATED_MAX_IDLE_LIVE_AGENTS, 0)
+  const elevatedMinPressureIdleMs = positiveInt(config?.elevatedMinPressureIdleMs, DEFAULT_ELEVATED_MIN_PRESSURE_IDLE_MS, 0)
+  const elevatedColdIdleEvictMs = positiveInt(config?.elevatedColdIdleEvictMs, DEFAULT_ELEVATED_COLD_IDLE_EVICT_MS, 0)
+  const criticalHeavyIdleEvictMs = positiveInt(config?.criticalHeavyIdleEvictMs, DEFAULT_CRITICAL_HEAVY_IDLE_EVICT_MS, 0)
+  const criticalIdleEvictMs = positiveInt(config?.criticalIdleEvictMs, DEFAULT_CRITICAL_IDLE_EVICT_MS, 0)
+  const criticalMaxIdleLiveAgents = positiveInt(config?.criticalMaxIdleLiveAgents, DEFAULT_CRITICAL_MAX_IDLE_LIVE_AGENTS, 0)
+  const criticalMinPressureIdleMs = positiveInt(config?.criticalMinPressureIdleMs, DEFAULT_CRITICAL_MIN_PRESSURE_IDLE_MS, 0)
+  const criticalColdIdleEvictMs = positiveInt(config?.criticalColdIdleEvictMs, DEFAULT_CRITICAL_COLD_IDLE_EVICT_MS, 0)
   const log = typeof config?.log === 'function'
     ? config.log
     : line => { try { ctx?.logger?.info?.(`[${name}] ${line}`) } catch {} }
+
+  const readHeapState = () => {
+    const sample = memoryProbe() || {}
+    const heapUsed = Number.isFinite(sample.heapUsed) && sample.heapUsed >= 0 ? sample.heapUsed : 0
+    const heapLimit = Number.isFinite(sample.heapLimit) && sample.heapLimit > 0 ? sample.heapLimit : 4096 * 1048576
+    const rss = Number.isFinite(sample.rss) && sample.rss >= 0 ? sample.rss : heapUsed
+    const heapRatio = heapUsed / heapLimit
+    const pressure = heapRatio >= criticalHeapRatio
+      ? 'critical'
+      : heapRatio >= elevatedHeapRatio
+        ? 'elevated'
+        : 'normal'
+    return { rss, heapUsed, heapLimit, heapRatio, pressure }
+  }
 
   const followedSessions = config?.followedLocalSessions instanceof Map
     ? config.followedLocalSessions
@@ -115,9 +175,24 @@ export function createSessionMemoryGuard(ctx, config = {}) {
   let sessionQueryService
   let fileUploadsService
   let sweeping = false
+  let pressureTimer = null
   let totalLiveEvicted = 0
   let totalColdEvicted = 0
   let lastSweepAt = 0
+
+  const schedulePressureSweep = () => {
+    if (!enabled || config?.disableTimer === true || pressureTimer !== null) return
+    const { pressure } = readHeapState()
+    if (pressure === 'normal') return
+    const delayMs = pressure === 'critical'
+      ? Math.max(1_000, Math.min(criticalHeavyIdleEvictMs, 10_000))
+      : Math.max(1_000, Math.min(elevatedHeavyIdleEvictMs, 20_000))
+    pressureTimer = setTimeout(() => {
+      pressureTimer = null
+      void sweep().catch(() => {})
+    }, delayMs)
+    pressureTimer.unref?.()
+  }
 
   const touch = id => {
     if (typeof id !== 'string' || !id) return
@@ -157,6 +232,7 @@ export function createSessionMemoryGuard(ctx, config = {}) {
         if (next === 0) nativeFollowedSessions.delete(sid)
         else nativeFollowedSessions.set(sid, next)
         touch(sid)
+        if (next === 0) schedulePressureSweep()
       }
       const onAbort = () => release()
       nativeFollowedSessions.set(sid, (nativeFollowedSessions.get(sid) ?? 0) + 1)
@@ -293,7 +369,13 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     const obsCache = sessionQueryService?._observations?.cache
     if (!(obsCache instanceof Map)) return []
     const ts = now()
-    const cutoffMs = opts.coldIdleEvictMs !== undefined ? positiveInt(opts.coldIdleEvictMs, coldIdleEvictMs, 0) : coldIdleEvictMs
+    const { pressure } = readHeapState()
+    const pressureColdMs = pressure === 'critical'
+      ? Math.min(coldIdleEvictMs, criticalColdIdleEvictMs)
+      : pressure === 'elevated'
+        ? Math.min(coldIdleEvictMs, elevatedColdIdleEvictMs)
+        : coldIdleEvictMs
+    const cutoffMs = opts.coldIdleEvictMs !== undefined ? positiveInt(opts.coldIdleEvictMs, coldIdleEvictMs, 0) : pressureColdMs
     const evicted = []
     for (const [id, entry] of [...obsCache.entries()]) {
       if (!entry || entry.refs !== 0) {
@@ -332,10 +414,33 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     const skipped = []
     try {
       const ts = now()
-      const effIdleMs = opts.idleEvictMs !== undefined ? positiveInt(opts.idleEvictMs, idleEvictMs, 0) : idleEvictMs
-      const effHeavyIdleMs = opts.heavyIdleEvictMs !== undefined ? positiveInt(opts.heavyIdleEvictMs, heavyIdleEvictMs, 0) : heavyIdleEvictMs
-      const effMaxIdle = opts.maxIdleLiveAgents !== undefined ? positiveInt(opts.maxIdleLiveAgents, maxIdleLiveAgents, 0) : maxIdleLiveAgents
-      const effMinPressureMs = opts.minPressureIdleMs !== undefined ? positiveInt(opts.minPressureIdleMs, minPressureIdleMs, 0) : minPressureIdleMs
+      const heap = readHeapState()
+      const pressure = heap.pressure
+      const baseIdleMs = pressure === 'critical'
+        ? Math.min(idleEvictMs, criticalIdleEvictMs)
+        : pressure === 'elevated'
+          ? Math.min(idleEvictMs, elevatedIdleEvictMs)
+          : idleEvictMs
+      const baseHeavyIdleMs = pressure === 'critical'
+        ? Math.min(heavyIdleEvictMs, criticalHeavyIdleEvictMs)
+        : pressure === 'elevated'
+          ? Math.min(heavyIdleEvictMs, elevatedHeavyIdleEvictMs)
+          : heavyIdleEvictMs
+      const baseMaxIdle = pressure === 'critical'
+        ? Math.min(maxIdleLiveAgents, criticalMaxIdleLiveAgents)
+        : pressure === 'elevated'
+          ? Math.min(maxIdleLiveAgents, elevatedMaxIdleLiveAgents)
+          : maxIdleLiveAgents
+      const baseMinPressureMs = pressure === 'critical'
+        ? Math.min(minPressureIdleMs, criticalMinPressureIdleMs)
+        : pressure === 'elevated'
+          ? Math.min(minPressureIdleMs, elevatedMinPressureIdleMs)
+          : minPressureIdleMs
+
+      const effIdleMs = opts.idleEvictMs !== undefined ? positiveInt(opts.idleEvictMs, idleEvictMs, 0) : baseIdleMs
+      const effHeavyIdleMs = opts.heavyIdleEvictMs !== undefined ? positiveInt(opts.heavyIdleEvictMs, heavyIdleEvictMs, 0) : baseHeavyIdleMs
+      const effMaxIdle = opts.maxIdleLiveAgents !== undefined ? positiveInt(opts.maxIdleLiveAgents, maxIdleLiveAgents, 0) : baseMaxIdle
+      const effMinPressureMs = opts.minPressureIdleMs !== undefined ? positiveInt(opts.minPressureIdleMs, minPressureIdleMs, 0) : baseMinPressureMs
 
       const liveList = typeof agentsService?.list === 'function' ? agentsService.list() : []
       const idleCandidates = []
@@ -397,9 +502,9 @@ export function createSessionMemoryGuard(ctx, config = {}) {
 
       const coldEvicted = sweepCold(opts)
       if (liveEvicted.length > 0 || coldEvicted.length > 0) {
-        log(`evicted live=${liveEvicted.length} cold=${coldEvicted.length} remainingLive=${typeof agentsService?.list === 'function' ? agentsService.list().length : 0}`)
+        log(`evicted live=${liveEvicted.length} cold=${coldEvicted.length} remainingLive=${typeof agentsService?.list === 'function' ? agentsService.list().length : 0} pressure=${pressure} heap=${(heap.heapUsed / 1048576).toFixed(0)}/${(heap.heapLimit / 1048576).toFixed(0)}MB`)
       }
-      return { liveEvicted, coldEvicted, skipped }
+      return { liveEvicted, coldEvicted, skipped, pressure }
     } finally {
       sweeping = false
     }
@@ -407,7 +512,7 @@ export function createSessionMemoryGuard(ctx, config = {}) {
 
   const stats = () => {
     const obsCache = sessionQueryService?._observations?.cache
-    const mem = process.memoryUsage()
+    const heap = readHeapState()
     return {
       enabled,
       liveAgents: typeof agentsService?.list === 'function' ? agentsService.list().length : 0,
@@ -419,15 +524,21 @@ export function createSessionMemoryGuard(ctx, config = {}) {
       totalLiveEvicted,
       totalColdEvicted,
       lastSweepAt,
-      rssMB: +(mem.rss / 1048576).toFixed(1),
-      heapUsedMB: +(mem.heapUsed / 1048576).toFixed(1),
+      rssMB: +(heap.rss / 1048576).toFixed(1),
+      heapUsedMB: +(heap.heapUsed / 1048576).toFixed(1),
+      heapLimitMB: +(heap.heapLimit / 1048576).toFixed(1),
+      heapRatio: +heap.heapRatio.toFixed(3),
+      pressure: heap.pressure,
     }
   }
 
   const start = () => {
     if (!enabled) return () => {}
     const disposers = []
-    const onFollowChange = sessionId => { touch(sessionId) }
+    const onFollowChange = sessionId => {
+      touch(sessionId)
+      if (!isFollowed(sessionId)) schedulePressureSweep()
+    }
     followListeners.add(onFollowChange)
     disposers.push(() => { followListeners.delete(onFollowChange) })
 
@@ -436,7 +547,10 @@ export function createSessionMemoryGuard(ctx, config = {}) {
         if (agent?.id) handles.delete(agent.id)
       }))
       disposers.push(ctx.on('agent/status', ({ agent }) => {
-        if (agent?.id) touch(agent.id)
+        if (agent?.id) {
+          touch(agent.id)
+          if (agent.status === 'idle') schedulePressureSweep()
+        }
       }))
       disposers.push(ctx.on('session/event', session => {
         if (session?.id) touch(session.id)
@@ -476,6 +590,10 @@ export function createSessionMemoryGuard(ctx, config = {}) {
     }
 
     return () => {
+      if (pressureTimer !== null) {
+        clearTimeout(pressureTimer)
+        pressureTimer = null
+      }
       for (const dispose of disposers.reverse()) {
         try { dispose?.() } catch {}
       }
