@@ -157,6 +157,8 @@ export function installRemoteSessionSync(ctx, labels, options = {}) {
   }
 }
 
+const selectGroupBy = state => state.groupBy
+
 export function installWorkspaceHostLabels(ctx, labels) {
   const copy = (lang, unknown) => ({
     unknown,
@@ -169,7 +171,7 @@ export function installWorkspaceHostLabels(ctx, labels) {
   ctx.effect(() => installRemoteSessionSync(ctx, labels), 'remote-hosts: remote session sync on host online')
   function WorkspaceHostLabels({ t, useStore }) {
     const hosts = useSyncExternalStore(labels.subscribe, labels.getSnapshot)
-    const groupBy = useStore(state => state.groupBy)
+    const groupBy = useStore(selectGroupBy)
     const selector = groupBy === 'flat' ? labels.sessionHostSelector : labels.workspaceHostSelector
     return createElement(
       'style',

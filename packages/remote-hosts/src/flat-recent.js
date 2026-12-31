@@ -311,9 +311,11 @@ function FlatMarks({ sessions, workspaces, t, translate }) {
   return createElement('span', { hidden: true, ref: anchor })
 }
 
+const selectFlatRecentMode = s => s.groupBy === 'flat' && s.orderBy === 'updated'
+
 export function flatRecentSidebar(Official, sessions, workspaces, translate) {
   return function FlatRecentSidebar(props) {
-    const active = props.useStore(s => s.groupBy === 'flat' && s.orderBy === 'updated')
+    const active = props.useStore(selectFlatRecentMode)
     return createElement(
       SidebarRecoveryBoundary,
       null,

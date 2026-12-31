@@ -65,3 +65,72 @@ test('only the updated workspace view adds group ordering, across removal and re
   assert.equal(render('workspace', 'updated'), 'local,remote,empty')
   stop()
 })
+
+test('recency view preserves WeakMap cache across alternating snapshots and passes referentially stable selectors to useWorkspaces/useStore', () => {
+  const project = createRecencyView()
+  const snapA = { items: [local, remote, empty], pinnedSessionIds: ['a'], archivedSessionIds: [] }
+  const snapB = { items: [local, remote, empty], pinnedSessionIds: ['a'], archivedSessionIds: ['b'] }
+  const vA1 = project(snapA, byId)
+  const vB1 = project(snapB, byId)
+  assert.equal(project(snapA, byId), vA1, 'alternating back to snapA must return exact cached view')
+  assert.equal(project(snapB, byId), vB1, 'alternating back to snapB must return exact cached view')
+  assert.equal(vA1.items, vB1.items, 'unchanged recency order must share items array across metadata snapshots')
+
+  // Verify props.useWorkspaces and props.useStore receive constant selector function references across renders
+  // and that sessionList.getSnapshot is NOT read inside the selector passed to props.useWorkspaces.
+  const seenWsSelectors = []
+  const seenStoreSelectors = []
+  let insideWsSelector = false
+  let sessionReadInsideWsSelector = false
+  const list = {
+    getSnapshot() {
+      if (insideWsSelector) sessionReadInsideWsSelector = true
+      return { byId }
+    },
+  }
+  const useWorkspaces = select => {
+    seenWsSelectors.push(select)
+    insideWsSelector = true
+    try { return select(snapA) } finally { insideWsSelector = false }
+  }
+  const useStore = select => {
+    seenStoreSelectors.push(select)
+    return select({ groupBy: 'workspace', orderBy: 'updated' })
+  }
+  const original = props => {
+    const items = props.useWorkspaces(s => s.items)
+    const phase = props.useWorkspaces(s => s.pinnedSessionIds)
+    return `${items.map(w => w.workspaceId).join(',')}|${phase.join(',')}`
+  }
+  const entry = { component: original }
+  const stop = installWorkspaceRecency(entry, list)
+  try {
+    const out1 = renderToStaticMarkup(createElement(entry.component, { useWorkspaces, useStore }))
+    const out2 = renderToStaticMarkup(createElement(entry.component, { useWorkspaces, useStore }))
+    assert.equal(out1, 'remote,local,empty|a')
+    assert.equal(out2, 'remote,local,empty|a')
+    assert.equal(sessionReadInsideWsSelector, false, 'sessionList must not be read inside props.useWorkspaces selector')
+    assert.equal(new Set(seenWsSelectors).size, 1, 'props.useWorkspaces must receive a single stable selector reference across all calls and renders')
+    assert.equal(new Set(seenStoreSelectors).size, 1, 'props.useStore must receive a single stable selector reference across renders')
+
+    // Verify zero extra React hooks inside useRankedWorkspaces: toggling between flat/manual and workspace/updated
+    // must work even when `useRankedWorkspaces` is invoked conditionally inside an already-mounted fiber.
+    let hookCountRanked = 0
+    let hookCountUnranked = 0
+    const countingWs = select => {
+      hookCountRanked += 1
+      return select(snapA)
+    }
+    renderToStaticMarkup(createElement(entry.component, {
+      useWorkspaces: countingWs,
+      useStore: s => s({ groupBy: 'workspace', orderBy: 'updated' }),
+    }))
+    renderToStaticMarkup(createElement(entry.component, {
+      useWorkspaces: select => { hookCountUnranked += 1; return select(snapA) },
+      useStore: s => s({ groupBy: 'flat', orderBy: 'updated' }),
+    }))
+    assert.equal(hookCountRanked, hookCountUnranked, 'ranked and unranked modes must invoke the exact same workspace hook count')
+  } finally {
+    stop()
+  }
+})

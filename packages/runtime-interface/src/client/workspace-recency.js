@@ -4,34 +4,41 @@ import { createElement, useMemo, useState, useEffect } from 'react'
 
 const RECENCY = Symbol.for('dsh.runtime-interface.workspace-recency')
 const identity = value => value
+const selectRankedMode = state => state.groupBy === 'workspace' && state.orderBy === 'updated'
 const adapters = new WeakMap()
 
 /** Focus changes replace official session summaries without changing workspace recency. */
 export function createRecencyView() {
-  let source, summaries, times, view
+  const bySnapshot = new WeakMap()
+  let lastItems, lastSummaries, lastTimes, lastOrdered
   return (snapshot, byId) => {
-    if (snapshot === source && byId === summaries) return view
+    const cached = snapshot && typeof snapshot === 'object' ? bySnapshot.get(snapshot) : undefined
+    if (cached && cached.summaries === byId) return cached.view
     const items = snapshot.items
-    let ordered = view?.items
-    if (items !== source?.items || byId !== summaries) {
+    let ordered = lastOrdered
+    if (items !== lastItems || byId !== lastSummaries) {
       const latest = items.map(workspace => workspace.sessionIds.reduce((time, id) => {
         const updated = byId[id]?.updatedAt
         return Number.isFinite(updated) && updated > time ? updated : time
       }, -Infinity))
-      if (items !== source?.items || latest.some((time, i) => time !== times[i])) {
+      if (items !== lastItems || !lastTimes || latest.length !== lastTimes.length || latest.some((time, i) => time !== lastTimes[i])) {
         const order = items.map((_, i) => i).sort((a, b) => latest[b] - latest[a] || a - b)
         if (order.every((index, i) => index === i)) ordered = items
         else if (!ordered || ordered.length !== items.length || order.some((index, i) => items[index] !== ordered[i])) {
           ordered = order.map(index => items[index])
         }
       }
-      times = latest
+      lastItems = items
+      lastSummaries = byId
+      lastTimes = latest
+      lastOrdered = ordered
     }
-    if (snapshot !== source || ordered !== view?.items) {
-      view = ordered === items ? snapshot : { ...snapshot, items: ordered }
+    const view = ordered === items
+      ? snapshot
+      : (cached && cached.view?.items === ordered ? cached.view : { ...snapshot, items: ordered })
+    if (snapshot && typeof snapshot === 'object') {
+      bySnapshot.set(snapshot, { summaries: byId, view })
     }
-    source = snapshot
-    summaries = byId
     return view
   }
 }
@@ -46,11 +53,17 @@ export function installWorkspaceRecency(entry, sessionList) {
   let active = true
   function WorkspaceRecency(props) {
     const [enabled, setEnabled] = useState(active)
-    const ranked = props.useStore(state => state.groupBy === 'workspace' && state.orderBy === 'updated')
+    const ranked = props.useStore(selectRankedMode)
     const useWorkspaces = useMemo(() => {
       const project = createRecencyView()
-      return function useRankedWorkspaces(selector = identity, ...args) {
-        return props.useWorkspaces(snapshot => selector(project(snapshot, sessionList.getSnapshot().byId)), ...args)
+      return function useRankedWorkspaces(selector = identity) {
+        // Keep the EXACT same React hook count/order as `props.useWorkspaces`
+        // (zero extra hooks!) so toggling `ranked` between flat/manual/updated
+        // never shifts Fiber hook slots, while passing constant `identity` so
+        // `useSyncExternalStoreWithSelector` never invalidates its memo or reads
+        // `sessionList` inside `[workspace-controller]` store notifications.
+        const baseSnapshot = props.useWorkspaces(identity)
+        return selector(project(baseSnapshot, sessionList.getSnapshot().byId))
       }
     }, [props.useWorkspaces])
     useEffect(() => {
